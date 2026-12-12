@@ -60,7 +60,7 @@ func main() {
 		gateway        = flag.String("gateway", "10.200.0.1", "Host-side default gateway for guests")
 		cniConfDir     = flag.String("cni-conf-dir", "", "CNI configuration directory (optional)")
 		cniBinDir      = flag.String("cni-bin-dir", "/opt/cni/bin", "CNI plugin binary directory")
-		streamingAddr  = flag.String("streaming-addr", "0.0.0.0:10250", "Streaming server address (exec/attach/portforward)")
+		streamingAddr  = flag.String("streaming-addr", "127.0.0.1:10250", "Streaming server address (exec/attach/portforward)")
 		logLevel       = flag.String("log-level", "info", "Log level (debug/info/warn/error)")
 		logJSON        = flag.Bool("log-json", false, "Emit JSON logs")
 	)

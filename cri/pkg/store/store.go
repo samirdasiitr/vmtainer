@@ -150,6 +150,24 @@ func New(baseDir string) (*Store, error) {
 
 // ---------- helpers ----------------------------------------------------------
 
+func ValidateID(id string) error {
+	if len(id) == 0 || len(id) > 128 {
+		return fmt.Errorf("store: invalid id length")
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == ':'
+		if !ok {
+			return fmt.Errorf("store: invalid character in id %q", id)
+		}
+	}
+	if id == "." || id == ".." || id[0] == '.' {
+		return fmt.Errorf("store: path traversal rejected in id %q", id)
+	}
+	return nil
+}
+
 func (s *Store) sandboxDir(id string) string {
 	return filepath.Join(s.baseDir, "sandboxes", id)
 }
@@ -194,6 +212,9 @@ func readJSON(path string, v interface{}) error {
 
 // CreateSandbox persists a new SandboxMeta record.
 func (s *Store) CreateSandbox(meta *SandboxMeta) error {
+	if err := ValidateID(meta.ID); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	dir := s.sandboxDir(meta.ID)
@@ -205,6 +226,9 @@ func (s *Store) CreateSandbox(meta *SandboxMeta) error {
 
 // GetSandbox retrieves a sandbox by ID.
 func (s *Store) GetSandbox(id string) (*SandboxMeta, error) {
+	if err := ValidateID(id); err != nil {
+		return nil, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	meta := &SandboxMeta{}
@@ -226,6 +250,9 @@ func (s *Store) UpdateSandbox(meta *SandboxMeta) error {
 
 // DeleteSandbox removes the sandbox record and its directory.
 func (s *Store) DeleteSandbox(id string) error {
+	if err := ValidateID(id); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return os.RemoveAll(s.sandboxDir(id))
@@ -261,6 +288,9 @@ func (s *Store) ListSandboxes() ([]*SandboxMeta, error) {
 
 // CreateContainer persists a new ContainerMeta record.
 func (s *Store) CreateContainer(meta *ContainerMeta) error {
+	if err := ValidateID(meta.ID); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	dir := s.containerDir(meta.ID)
@@ -272,6 +302,9 @@ func (s *Store) CreateContainer(meta *ContainerMeta) error {
 
 // GetContainer retrieves a container by ID.
 func (s *Store) GetContainer(id string) (*ContainerMeta, error) {
+	if err := ValidateID(id); err != nil {
+		return nil, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	meta := &ContainerMeta{}
@@ -293,6 +326,9 @@ func (s *Store) UpdateContainer(meta *ContainerMeta) error {
 
 // DeleteContainer removes the container record directory.
 func (s *Store) DeleteContainer(id string) error {
+	if err := ValidateID(id); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return os.RemoveAll(s.containerDir(id))
@@ -332,6 +368,9 @@ func (s *Store) ListContainers(sandboxID string) ([]*ContainerMeta, error) {
 
 // CreateImage persists a new ImageMeta record.
 func (s *Store) CreateImage(meta *ImageMeta) error {
+	if err := ValidateID(meta.ID); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	dir := s.imageDir(meta.ID)
@@ -343,6 +382,9 @@ func (s *Store) CreateImage(meta *ImageMeta) error {
 
 // GetImage retrieves an image by its content-addressable ID.
 func (s *Store) GetImage(id string) (*ImageMeta, error) {
+	if err := ValidateID(id); err != nil {
+		return nil, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	meta := &ImageMeta{}
@@ -377,6 +419,9 @@ func (s *Store) GetImageByRef(ref string) (*ImageMeta, error) {
 
 // DeleteImage removes an image record and its cached rootfs.
 func (s *Store) DeleteImage(id string) error {
+	if err := ValidateID(id); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return os.RemoveAll(s.imageDir(id))

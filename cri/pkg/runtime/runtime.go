@@ -16,13 +16,17 @@ package runtime
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -73,7 +77,7 @@ type RuntimeService struct {
 // NewRuntimeService constructs a RuntimeService.
 func NewRuntimeService(cfg Config, st *store.Store, netMgr *network.Manager, vmmMgr *vmm.Manager) (*RuntimeService, error) {
 	if cfg.StreamingAddress == "" {
-		cfg.StreamingAddress = "0.0.0.0:" + streamingServerPort
+		cfg.StreamingAddress = "127.0.0.1:" + streamingServerPort
 	}
 	rs := &RuntimeService{
 		cfg:    cfg,
@@ -930,15 +934,22 @@ func generateID() string {
 	return fmt.Sprintf("%x", b)
 }
 
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
 func buildEntrypoint(command, args []string, workingDir string) string {
 	parts := append(command, args...)
 	if len(parts) == 0 {
 		return "/bin/sh"
 	}
-	// If there is a working directory, prefix with "cd <dir> && ".
-	ep := strings.Join(parts, " ")
+	quoted := make([]string, len(parts))
+	for i, p := range parts {
+		quoted[i] = shellQuote(p)
+	}
+	ep := strings.Join(quoted, " ")
 	if workingDir != "" {
-		ep = fmt.Sprintf("cd %s && %s", workingDir, ep)
+		ep = fmt.Sprintf("cd %s && %s", shellQuote(workingDir), ep)
 	}
 	return ep
 }
@@ -1029,14 +1040,27 @@ func copyFile(src, dst string, mode os.FileMode) error {
 // via a serial console virtiofs channel — the same mechanism as ExecSync but
 // without a timeout.
 
+type streamToken struct {
+	kind    string
+	id      string
+	expires time.Time
+}
+
 type streamingServer struct {
-	addr string
-	rs   *RuntimeService
-	mux  *http.ServeMux
+	addr   string
+	rs     *RuntimeService
+	mux    *http.ServeMux
+	mu     sync.Mutex
+	tokens map[string]streamToken
 }
 
 func newStreamingServer(addr string, rs *RuntimeService) *streamingServer {
-	ss := &streamingServer{addr: addr, rs: rs, mux: http.NewServeMux()}
+	ss := &streamingServer{
+		addr:   addr,
+		rs:     rs,
+		mux:    http.NewServeMux(),
+		tokens: make(map[string]streamToken),
+	}
 	ss.mux.HandleFunc("/exec/", ss.handleExec)
 	ss.mux.HandleFunc("/attach/", ss.handleAttach)
 	ss.mux.HandleFunc("/portforward/", ss.handlePortForward)
@@ -1045,8 +1069,9 @@ func newStreamingServer(addr string, rs *RuntimeService) *streamingServer {
 
 func (ss *streamingServer) start() error {
 	srv := &http.Server{
-		Addr:    ss.addr,
-		Handler: ss.mux,
+		Addr:              ss.addr,
+		Handler:           ss.mux,
+		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go func() {
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -1058,15 +1083,48 @@ func (ss *streamingServer) start() error {
 }
 
 func (ss *streamingServer) buildURL(kind, id string) string {
+	var raw [24]byte
+	_, _ = rand.Read(raw[:])
+	tok := hex.EncodeToString(raw[:])
+
+	now := time.Now()
+	ss.mu.Lock()
+	for k, v := range ss.tokens {
+		if now.After(v.expires) {
+			delete(ss.tokens, k)
+		}
+	}
+	ss.tokens[tok] = streamToken{kind: kind, id: id, expires: now.Add(60 * time.Second)}
+	ss.mu.Unlock()
+
 	host := ss.addr
 	if strings.HasPrefix(host, "0.0.0.0:") {
 		host = "127.0.0.1:" + strings.TrimPrefix(host, "0.0.0.0:")
 	}
-	return fmt.Sprintf("http://%s/%s/%s", host, kind, id)
+	return fmt.Sprintf("http://%s/%s/%s?token=%s", host, kind, id, tok)
+}
+
+func (ss *streamingServer) consumeToken(r *http.Request, kind, id string) bool {
+	tok := r.URL.Query().Get("token")
+	if tok == "" {
+		return false
+	}
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	st, ok := ss.tokens[tok]
+	if !ok {
+		return false
+	}
+	delete(ss.tokens, tok)
+	return st.kind == kind && st.id == id && time.Now().Before(st.expires)
 }
 
 func (ss *streamingServer) handleExec(w http.ResponseWriter, r *http.Request) {
 	containerID := filepath.Base(r.URL.Path)
+	if !ss.consumeToken(r, "exec", containerID) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
 	c, err := ss.rs.store.GetContainer(containerID)
 	if err != nil {
 		http.Error(w, "container not found", http.StatusNotFound)
@@ -1095,33 +1153,41 @@ func (ss *streamingServer) handleExec(w http.ResponseWriter, r *http.Request) {
 
 func (ss *streamingServer) handleAttach(w http.ResponseWriter, r *http.Request) {
 	containerID := filepath.Base(r.URL.Path)
+	if !ss.consumeToken(r, "attach", containerID) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
 	if _, err := ss.rs.store.GetContainer(containerID); err != nil {
 		http.Error(w, "container not found", http.StatusNotFound)
 		return
 	}
-	// Attach via the exec mechanism with an interactive shell.
-	// In production this would upgrade to WebSocket / SPDY and wire a serial
-	// console.  Stub responds 501 to signal the limitation clearly.
 	http.Error(w, "attach: interactive sessions require virtio-vsock; not yet implemented", http.StatusNotImplemented)
 }
 
 func (ss *streamingServer) handlePortForward(w http.ResponseWriter, r *http.Request) {
 	sandboxID := filepath.Base(r.URL.Path)
+	if !ss.consumeToken(r, "portforward", sandboxID) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
 	sb, err := ss.rs.store.GetSandbox(sandboxID)
 	if err != nil {
 		http.Error(w, "sandbox not found", http.StatusNotFound)
 		return
 	}
-	// Resolve target from query parameters.
 	portStr := r.URL.Query().Get("port")
-	if portStr == "" {
-		http.Error(w, "missing port parameter", http.StatusBadRequest)
+	portNum, err := strconv.Atoi(portStr)
+	if err != nil || portNum < 1 || portNum > 65535 {
+		http.Error(w, "invalid port parameter", http.StatusBadRequest)
 		return
 	}
 	guestIP := strings.Split(sb.Network.IP, "/")[0]
-	target := fmt.Sprintf("%s:%s", guestIP, portStr)
+	if net.ParseIP(guestIP) == nil {
+		http.Error(w, "invalid sandbox IP", http.StatusInternalServerError)
+		return
+	}
+	target := net.JoinHostPort(guestIP, strconv.Itoa(portNum))
 
-	// Forward the TCP connection.
 	conn, err := dialTCP(r.Context(), target)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("portforward: dial %s: %v", target, err), http.StatusBadGateway)
@@ -1147,31 +1213,6 @@ func (ss *streamingServer) handlePortForward(w http.ResponseWriter, r *http.Requ
 }
 
 func dialTCP(ctx context.Context, addr string) (io.ReadWriteCloser, error) {
-	cmd := exec.CommandContext(ctx, "nc", "-q1", strings.Split(addr, ":")[0], strings.Split(addr, ":")[1])
-	pr, pw, err := os.Pipe()
-	if err != nil {
-		return nil, err
-	}
-	cmd.Stdout = pw
-	cmd.Stdin = pr
-	if err := cmd.Start(); err != nil {
-		pr.Close()
-		pw.Close()
-		return nil, fmt.Errorf("portforward: nc: %w", err)
-	}
-	return &ncConn{cmd: cmd, r: pr, w: pw}, nil
-}
-
-type ncConn struct {
-	cmd *exec.Cmd
-	r   *os.File
-	w   *os.File
-}
-
-func (c *ncConn) Read(b []byte) (int, error)  { return c.r.Read(b) }
-func (c *ncConn) Write(b []byte) (int, error) { return c.w.Write(b) }
-func (c *ncConn) Close() error {
-	c.r.Close()
-	c.w.Close()
-	return c.cmd.Process.Kill()
+	d := &net.Dialer{Timeout: 5 * time.Second}
+	return d.DialContext(ctx, "tcp", addr)
 }

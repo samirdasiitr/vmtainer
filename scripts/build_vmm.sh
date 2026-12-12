@@ -14,11 +14,19 @@ ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 mkdir -p "$ROOT/build/vmm"
 
-echo "[build_vmm] Compiling vmtainer (vmm.cpp + virtio.cpp)..."
+ARCH="$(uname -m)"
+EXTRA_LIBS=()
+if [[ "$ARCH" == "aarch64" || "$ARCH" == "arm64" ]]; then
+    EXTRA_LIBS+=("-lfdt")
+fi
+
+echo "[build_vmm] Compiling vmtainer ($ARCH: vmm.cpp + virtio.cpp)..."
 g++ -O2 -std=c++17 -Wall -Wextra \
+    -fstack-protector-strong -D_FORTIFY_SOURCE=2 \
+    -fPIE -pie -Wl,-z,relro,-z,now -Wl,-z,noexecstack \
     "$ROOT/src/vmm.cpp" \
     "$ROOT/src/virtio.cpp" \
     -o "$ROOT/build/vmm/vmtainer" \
-    -pthread
+    -pthread "${EXTRA_LIBS[@]}"
 
 echo "[build_vmm] Successfully built $ROOT/build/vmm/vmtainer"

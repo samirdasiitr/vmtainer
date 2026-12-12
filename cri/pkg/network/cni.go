@@ -214,8 +214,17 @@ func (m *Manager) TeardownSandbox(sandboxID, tapName, ip string) error {
 
 // PortForward adds an iptables DNAT rule forwarding hostPort → vmIP:containerPort.
 func PortForward(vmIP string, hostPort, containerPort int32, protocol string) error {
+	if net.ParseIP(vmIP) == nil {
+		return fmt.Errorf("iptables DNAT: invalid vmIP %q", vmIP)
+	}
+	if hostPort <= 0 || hostPort > 65535 || containerPort <= 0 || containerPort > 65535 {
+		return fmt.Errorf("iptables DNAT: invalid ports %d->%d", hostPort, containerPort)
+	}
 	if protocol == "" {
 		protocol = "tcp"
+	}
+	if protocol != "tcp" && protocol != "udp" {
+		return fmt.Errorf("iptables DNAT: invalid protocol %q", protocol)
 	}
 	args := []string{
 		"-t", "nat", "-A", "PREROUTING",
@@ -228,16 +237,28 @@ func PortForward(vmIP string, hostPort, containerPort int32, protocol string) er
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("iptables DNAT: %w: %s", err, string(out))
 	}
-	// Also ensure MASQUERADE / FORWARD accepts it.
-	_ = exec.Command("iptables", "-t", "nat", "-A", "POSTROUTING", "-j", "MASQUERADE").Run()
-	_ = exec.Command("iptables", "-A", "FORWARD", "-j", "ACCEPT").Run()
+	// Scope MASQUERADE and FORWARD strictly to this VM's destination IP/port.
+	fwdArgs := []string{"-p", protocol, "-d", vmIP, "--dport", fmt.Sprintf("%d", containerPort), "-j", "ACCEPT"}
+	if exec.Command("iptables", append([]string{"-C", "FORWARD"}, fwdArgs...)...).Run() != nil {
+		_ = exec.Command("iptables", append([]string{"-A", "FORWARD"}, fwdArgs...)...).Run()
+	}
+	masqArgs := []string{"-t", "nat", "-s", vmIP, "-j", "MASQUERADE"}
+	if exec.Command("iptables", append([]string{"-C", "POSTROUTING"}, masqArgs[2:]...)...).Run() != nil {
+		_ = exec.Command("iptables", "-t", "nat", "-A", "POSTROUTING", "-s", vmIP, "-j", "MASQUERADE").Run()
+	}
 	return nil
 }
 
 // RemovePortForward removes a previously added DNAT rule.
 func RemovePortForward(vmIP string, hostPort, containerPort int32, protocol string) error {
+	if net.ParseIP(vmIP) == nil || hostPort <= 0 || hostPort > 65535 || containerPort <= 0 || containerPort > 65535 {
+		return fmt.Errorf("iptables remove DNAT: invalid args")
+	}
 	if protocol == "" {
 		protocol = "tcp"
+	}
+	if protocol != "tcp" && protocol != "udp" {
+		return fmt.Errorf("iptables remove DNAT: invalid protocol %q", protocol)
 	}
 	args := []string{
 		"-t", "nat", "-D", "PREROUTING",
@@ -251,6 +272,7 @@ func RemovePortForward(vmIP string, hostPort, containerPort int32, protocol stri
 	if err != nil {
 		return fmt.Errorf("iptables remove DNAT: %w: %s", err, string(out))
 	}
+	_ = exec.Command("iptables", "-D", "FORWARD", "-p", protocol, "-d", vmIP, "--dport", fmt.Sprintf("%d", containerPort), "-j", "ACCEPT").Run()
 	return nil
 }
 

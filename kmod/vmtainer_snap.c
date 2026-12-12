@@ -22,10 +22,13 @@
 
 #define pr_fmt(fmt) "vmtainer_snap: " fmt
 
+#include <linux/atomic.h>
+#include <linux/capability.h>
 #include <linux/cdev.h>
 #include <linux/device.h>
 #include <linux/fs.h>
 #include <linux/ioctl.h>
+#include <linux/kref.h>
 #include <linux/mm.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
@@ -37,25 +40,72 @@
 
 #include "vmtainer_snap.h"
 
+#define VMTAINER_SNAP_MAX_SIZE (4UL << 30) /* 4 GiB hard cap */
+
 /*
- * Per-file-descriptor state.  Every open() gets its own allocation so
- * multiple userspace processes/threads can use the device concurrently.
+ * Per-file-descriptor state. Reference-counted via kref so vmalloc_user()
+ * memory is NEVER freed while any user VMA remains mapped.
  */
 struct vmtainer_snap_ctx {
 	void		*buf;
 	size_t		size;
 	struct mutex	lock;
+	struct kref	ref;
+	atomic_t	map_count;
+};
+
+static void vmtainer_snap_ctx_free(struct kref *ref)
+{
+	struct vmtainer_snap_ctx *ctx =
+		container_of(ref, struct vmtainer_snap_ctx, ref);
+
+	if (ctx->buf) {
+		vfree(ctx->buf);
+		ctx->buf = NULL;
+		ctx->size = 0;
+	}
+	kfree(ctx);
+}
+
+static void vmtainer_snap_vma_open(struct vm_area_struct *vma)
+{
+	struct vmtainer_snap_ctx *ctx = vma->vm_private_data;
+
+	if (ctx) {
+		kref_get(&ctx->ref);
+		atomic_inc(&ctx->map_count);
+	}
+}
+
+static void vmtainer_snap_vma_close(struct vm_area_struct *vma)
+{
+	struct vmtainer_snap_ctx *ctx = vma->vm_private_data;
+
+	if (ctx) {
+		atomic_dec(&ctx->map_count);
+		kref_put(&ctx->ref, vmtainer_snap_ctx_free);
+	}
+}
+
+static const struct vm_operations_struct vmtainer_snap_vm_ops = {
+	.open	= vmtainer_snap_vma_open,
+	.close	= vmtainer_snap_vma_close,
 };
 
 static int vmtainer_snap_open(struct inode *inode, struct file *filp)
 {
 	struct vmtainer_snap_ctx *ctx;
 
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+
 	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
 	if (!ctx)
 		return -ENOMEM;
 
 	mutex_init(&ctx->lock);
+	kref_init(&ctx->ref);
+	atomic_set(&ctx->map_count, 0);
 	filp->private_data = ctx;
 	pr_info("opened fd %p\n", filp);
 	return 0;
@@ -68,15 +118,8 @@ static int vmtainer_snap_release(struct inode *inode, struct file *filp)
 	if (!ctx)
 		return 0;
 
-	mutex_lock(&ctx->lock);
-	if (ctx->buf) {
-		vfree(ctx->buf);
-		ctx->buf = NULL;
-		ctx->size = 0;
-	}
-	mutex_unlock(&ctx->lock);
-
-	kfree(ctx);
+	filp->private_data = NULL;
+	kref_put(&ctx->ref, vmtainer_snap_ctx_free);
 	pr_info("released fd %p\n", filp);
 	return 0;
 }
@@ -100,20 +143,19 @@ static long vmtainer_snap_ioctl(struct file *filp, unsigned int cmd,
 				   sizeof(req_size)))
 			return -EFAULT;
 
-		if (req_size == 0)
+		if (req_size == 0 || req_size > VMTAINER_SNAP_MAX_SIZE)
 			return -EINVAL;
 
 		aligned_size = PAGE_ALIGN(req_size);
-		if (aligned_size == 0)
+		if (aligned_size == 0 || aligned_size > VMTAINER_SNAP_MAX_SIZE)
 			return -EINVAL;
 
 		mutex_lock(&ctx->lock);
 
-		/* Replace any previous allocation on this fd. */
-		if (ctx->buf) {
-			vfree(ctx->buf);
-			ctx->buf = NULL;
-			ctx->size = 0;
+		/* Forbid reallocation once mapped (or already allocated) to prevent UAF. */
+		if (ctx->buf || atomic_read(&ctx->map_count) > 0) {
+			mutex_unlock(&ctx->lock);
+			return -EBUSY;
 		}
 
 		/*
@@ -198,13 +240,18 @@ static int vmtainer_snap_mmap(struct file *filp,
 	 * into the calling process' address space, giving userspace zero-copy
 	 * read/write access to the kernel-resident snapshot.
 	 */
-	vm_flags_set(vma, VM_DONTEXPAND);
+	vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
 	ret = remap_vmalloc_range(vma, ctx->buf, 0);
 	if (ret) {
 		pr_err("remap_vmalloc_range failed for fd %p: %d\n",
 		       filp, ret);
 		goto out_unlock;
 	}
+
+	vma->vm_ops = &vmtainer_snap_vm_ops;
+	vma->vm_private_data = ctx;
+	kref_get(&ctx->ref);
+	atomic_inc(&ctx->map_count);
 
 	pr_info("mapped %lu bytes for fd %p\n", wanted, filp);
 
@@ -226,7 +273,7 @@ static struct miscdevice vmtainer_snap_misc = {
 	.minor	= MISC_DYNAMIC_MINOR,
 	.name	= "vmtainer_snap",
 	.fops	= &vmtainer_snap_fops,
-	.mode	= 0666,
+	.mode	= 0600,
 };
 
 static int __init vmtainer_snap_init(void)

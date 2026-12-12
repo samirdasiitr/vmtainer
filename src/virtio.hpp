@@ -85,9 +85,17 @@ static constexpr uint64_t VIRTIO_NET_MMIO_GPA  = 0xd0002000ULL;
 static constexpr uint64_t VIRTIO_NET_MMIO_SIZE = 0x1000;
 static constexpr uint32_t VIRTIO_NET_MMIO_IRQ  = 6;
 
+// Virtio-MMIO regions for virtio-blk devices (raw files, /dev/loop*, /dev/mapper/*).
+static constexpr int      MAX_BLK_DEVS         = 4;
+static constexpr int      MAX_BLK_QUEUES       = 8;
+static constexpr uint64_t BLK_MMIO_BASE_GPA    = 0xd0003000ULL;
+static constexpr uint64_t BLK_MMIO_SIZE        = 0x1000;
+static constexpr uint32_t BLK_MMIO_IRQS[MAX_BLK_DEVS] = {7, 9, 10, 11};
+
 // Virtio device / vendor IDs
-static constexpr uint32_t VIRTIO_DEV_FS     = 26;  // virtio type for virtiofs
 static constexpr uint32_t VIRTIO_DEV_NET    = 1;   // virtio type for network
+static constexpr uint32_t VIRTIO_DEV_BLK    = 2;   // virtio type for block
+static constexpr uint32_t VIRTIO_DEV_FS     = 26;  // virtio type for virtiofs
 static constexpr uint32_t VIRTIO_VENDOR_ID  = 0x554d4551; // "QEMU"
 
 // Virtio MMIO register offsets (virtio 1.0+ MMIO transport, spec 4.2.2)
@@ -159,6 +167,54 @@ struct __attribute__((packed)) VirtioNetHdr {
     uint16_t num_buffers;
 };
 static_assert(sizeof(VirtioNetHdr) == 12, "virtio_net_hdr_v1 must be 12 bytes");
+
+// Virtio-blk feature bits
+static constexpr uint64_t VIRTIO_BLK_F_SIZE_MAX = (1ULL << 1);
+static constexpr uint64_t VIRTIO_BLK_F_SEG_MAX  = (1ULL << 2);
+static constexpr uint64_t VIRTIO_BLK_F_RO       = (1ULL << 5);
+static constexpr uint64_t VIRTIO_BLK_F_BLK_SIZE = (1ULL << 6);
+static constexpr uint64_t VIRTIO_BLK_F_FLUSH    = (1ULL << 9);
+static constexpr uint64_t VIRTIO_BLK_F_MQ       = (1ULL << 12);
+
+// Virtio-blk request types
+static constexpr uint32_t VIRTIO_BLK_T_IN       = 0;
+static constexpr uint32_t VIRTIO_BLK_T_OUT      = 1;
+static constexpr uint32_t VIRTIO_BLK_T_FLUSH    = 4;
+static constexpr uint32_t VIRTIO_BLK_T_GET_ID   = 8;
+
+// Virtio-blk status codes
+static constexpr uint8_t  VIRTIO_BLK_S_OK       = 0;
+static constexpr uint8_t  VIRTIO_BLK_S_IOERR    = 1;
+static constexpr uint8_t  VIRTIO_BLK_S_UNSUPP   = 2;
+
+// Virtio-blk config space (matches Linux struct virtio_blk_config)
+struct __attribute__((packed)) VirtioBlkConfig {
+    uint64_t capacity;          // in 512-byte sectors
+    uint32_t size_max;
+    uint32_t seg_max;
+    struct {
+        uint16_t cylinders;
+        uint8_t  heads;
+        uint8_t  sectors;
+    } geometry;
+    uint32_t blk_size;
+    uint8_t  physical_block_exp;
+    uint8_t  alignment_offset;
+    uint16_t min_io_size;
+    uint32_t opt_io_size;
+    uint8_t  writeback;
+    uint8_t  unused0;
+    uint16_t num_queues;
+};
+static_assert(sizeof(VirtioBlkConfig) == 36, "VirtioBlkConfig must be 36 bytes");
+
+// Virtio-blk request header
+struct __attribute__((packed)) VirtioBlkReqHdr {
+    uint32_t type;
+    uint32_t reserved;
+    uint64_t sector;
+};
+static_assert(sizeof(VirtioBlkReqHdr) == 16, "VirtioBlkReqHdr must be 16 bytes");
 
 // Split virtqueue ring structures (for direct descriptor processing)
 struct VringDesc {

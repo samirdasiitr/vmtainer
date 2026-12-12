@@ -26,6 +26,17 @@
 /* I/O ports */
 #define SERIAL_PORT     0x3f8
 #define SHUTDOWN_PORT   0x64
+#define RESET_PORT_CF9  0xcf9
+#define ACPI_PM1A_PORT  0x604
+
+/* Guest RAM split around the 32-bit MMIO/APIC hole (3 GiB - 4 GiB) */
+#define LOW_RAM_LIMIT   0xc0000000ULL
+#define HIGH_RAM_BASE   0x100000000ULL
+
+/* ACPI and Intel MP tables in reserved ROM area (0xE0000 - 0xFFFFF) */
+#define ACPI_TABLES_BEGIN 0x000e0000ULL
+#define ACPI_TABLES_SIZE  0x00010000ULL
+#define MPTABLE_ADDR      0x000f9000ULL
 
 #ifndef MAP_HUGE_2MB
 #define MAP_HUGE_2MB (21 << 26)

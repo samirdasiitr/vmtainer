@@ -300,8 +300,19 @@ int main() {
     }
 
     if (pid == 0) {
-        if (chroot("/share") != 0) { perror("chroot"); _exit(1); }
-        if (chdir("/") != 0) { perror("chdir"); _exit(1); }
+        // Remove raw physical memory device nodes before running workload
+        unlink("/share/dev/mem");
+        unlink("/share/dev/kmem");
+        unlink("/share/dev/port");
+
+        // Switch root cleanly so initramfs is detached (prevents chroot escape)
+        if (chdir("/share") != 0) { perror("chdir /share"); _exit(1); }
+        if (mount("/share", "/", NULL, MS_MOVE, NULL) == 0) {
+            if (chroot(".") != 0) { perror("chroot"); _exit(1); }
+        } else {
+            if (chroot("/share") != 0) { perror("chroot"); _exit(1); }
+        }
+        if (chdir("/") != 0) { perror("chdir /"); _exit(1); }
 
         char exec_cmd[1200];
         snprintf(exec_cmd, sizeof(exec_cmd), "exec %s", entrypoint);
@@ -337,7 +348,13 @@ int main() {
     sync();
     reboot(RB_POWER_OFF);
     for (;;) {
+#if defined(__x86_64__)
         __asm__ volatile("cli; hlt");
+#elif defined(__aarch64__)
+        __asm__ volatile("msr daifset, #2; wfi");
+#else
+        pause();
+#endif
     }
     return rc;
 }

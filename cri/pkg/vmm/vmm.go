@@ -356,9 +356,22 @@ func ExecSync(ctx context.Context, rootfsDir string, cmd []string, timeout time.
 		time.Sleep(200 * time.Millisecond)
 	}
 
-	data, err := os.ReadFile(resultPath)
+	// Open result file without following guest-planted symlinks and bound read size.
+	fi, err := os.Lstat(resultPath)
 	if err != nil {
 		return nil, fmt.Errorf("vmm: exec: read result (timeout?): %w", err)
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("vmm: exec: result is not a regular file (symlink rejected)")
+	}
+	rf, err := os.OpenFile(resultPath, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, fmt.Errorf("vmm: exec: open result: %w", err)
+	}
+	defer rf.Close()
+	data, err := io.ReadAll(io.LimitReader(rf, 4<<20))
+	if err != nil {
+		return nil, fmt.Errorf("vmm: exec: read result: %w", err)
 	}
 
 	type execResult struct {

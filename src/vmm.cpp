@@ -15,13 +15,400 @@
 //   vmtainer clone   <snapshot> <count> --share <dir>
 
 #include "vmm.hpp"
+#include <cstddef>
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
 
 bool g_debug = false;
+
+#ifndef PR_SCHED_CORE
+#define PR_SCHED_CORE 62
+#define PR_SCHED_CORE_GET 0
+#define PR_SCHED_CORE_CREATE 1
+#define PR_SCHED_CORE_SHARE_TO 2
+#define PR_SCHED_CORE_SHARE_FROM 3
+#endif
+#ifndef PR_SCHED_CORE_SCOPE_THREAD
+#define PR_SCHED_CORE_SCOPE_THREAD 0
+#endif
+#ifndef PR_SCHED_CORE_SCOPE_THREAD_GROUP
+#define PR_SCHED_CORE_SCOPE_THREAD_GROUP 1
+#endif
+
+bool Vmm::enable_core_scheduling() {
+  if (!use_core_scheduling_)
+    return true;
+  if (prctl(PR_SCHED_CORE, PR_SCHED_CORE_CREATE, 0,
+            PR_SCHED_CORE_SCOPE_THREAD_GROUP, 0) < 0) {
+    perror("prctl(PR_SCHED_CORE_CREATE)");
+    return false;
+  }
+  uint64_t cookie = 0;
+  if (prctl(PR_SCHED_CORE, PR_SCHED_CORE_GET, 0, PR_SCHED_CORE_SCOPE_THREAD,
+            (unsigned long)&cookie) == 0) {
+    core_sched_cookie_ = cookie;
+  }
+  if (core_sched_cookie_ == 0) {
+    fprintf(stderr,
+            "[VMM] core_scheduling: kernel returned zero cookie (is CONFIG_SCHED_CORE enabled?)\n");
+    return false;
+  }
+  printf("[VMM] core_scheduling=vm enabled (cookie=0x%llx, scope=thread_group)\n",
+         (unsigned long long)core_sched_cookie_);
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// VMM Jail: privilege drop + PR_SET_NO_NEW_PRIVS + Landlock + Seccomp-BPF
+// ---------------------------------------------------------------------------
+
+#ifndef LANDLOCK_CREATE_RULESET_VERSION
+#define LANDLOCK_CREATE_RULESET_VERSION (1U << 0)
+#endif
+#ifndef __NR_landlock_create_ruleset
+#define __NR_landlock_create_ruleset 444
+#endif
+#ifndef __NR_landlock_restrict_self
+#define __NR_landlock_restrict_self 446
+#endif
+#ifndef SECCOMP_SET_MODE_FILTER
+#define SECCOMP_SET_MODE_FILTER 1
+#endif
+#ifndef SECCOMP_FILTER_FLAG_TSYNC
+#define SECCOMP_FILTER_FLAG_TSYNC (1UL << 0)
+#endif
+#ifndef SECCOMP_RET_KILL_PROCESS
+#define SECCOMP_RET_KILL_PROCESS 0x80000000U
+#endif
+
+static bool apply_landlock_deny_all() {
+  long abi = syscall(__NR_landlock_create_ruleset, nullptr, 0,
+                     LANDLOCK_CREATE_RULESET_VERSION);
+  if (abi < 1) {
+    fprintf(stderr, "[VMM] landlock unavailable (abi=%ld, errno=%d)\n", abi,
+            errno);
+    return false;
+  }
+  struct {
+    uint64_t handled_access_fs;
+  } attr = {};
+  // ABI v1: bits 0..12 (EXECUTE..MAKE_SYM)
+  attr.handled_access_fs = 0x1FFFULL;
+  if (abi >= 2)
+    attr.handled_access_fs |= (1ULL << 13); // REFER
+  if (abi >= 3)
+    attr.handled_access_fs |= (1ULL << 14); // TRUNCATE
+
+  int ruleset_fd =
+      (int)syscall(__NR_landlock_create_ruleset, &attr, sizeof(attr), 0);
+  if (ruleset_fd < 0) {
+    perror("landlock_create_ruleset");
+    return false;
+  }
+  // Empty ruleset (zero allowed paths): blocks all subsequent host FS access.
+  if (syscall(__NR_landlock_restrict_self, ruleset_fd, 0) < 0) {
+    perror("landlock_restrict_self");
+    close(ruleset_fd);
+    return false;
+  }
+  close(ruleset_fd);
+  printf("[VMM] landlock enabled (abi=%ld, deny-all host filesystem)\n", abi);
+  return true;
+}
+
+static bool install_seccomp_filter() {
+#if defined(__x86_64__)
+  constexpr uint32_t EXPECTED_ARCH = AUDIT_ARCH_X86_64;
+#elif defined(__aarch64__)
+  constexpr uint32_t EXPECTED_ARCH = AUDIT_ARCH_AARCH64;
+#else
+  return false;
+#endif
+
+  std::vector<struct sock_filter> f;
+  auto emit = [&](uint16_t code, uint8_t jt, uint8_t jf, uint32_t k) {
+    f.push_back(sock_filter{code, jt, jf, k});
+  };
+  auto allow_nr = [&](uint32_t nr) {
+    emit(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, nr);
+    emit(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW);
+  };
+
+  // 1. Validate architecture
+  emit(BPF_LD | BPF_W | BPF_ABS, 0, 0,
+       (uint32_t)offsetof(struct seccomp_data, arch));
+  emit(BPF_JMP | BPF_JEQ | BPF_K, 1, 0, EXPECTED_ARCH);
+  emit(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_KILL_PROCESS);
+
+  // 2. Load syscall number
+  emit(BPF_LD | BPF_W | BPF_ABS, 0, 0,
+       (uint32_t)offsetof(struct seccomp_data, nr));
+
+  // 3. Strict allowlist of runtime syscalls (NO execve, open/openat, socket, connect, mount, fork)
+  allow_nr(__NR_read);
+  allow_nr(__NR_write);
+  allow_nr(__NR_pread64);
+  allow_nr(__NR_pwrite64);
+  allow_nr(__NR_preadv);
+  allow_nr(__NR_pwritev);
+  allow_nr(__NR_fdatasync);
+  allow_nr(__NR_fsync);
+#ifdef __NR_io_uring_enter
+  allow_nr(__NR_io_uring_enter);
+#endif
+  allow_nr(__NR_close);
+  allow_nr(__NR_lseek);
+  allow_nr(__NR_fstat);
+  allow_nr(__NR_newfstatat);
+#ifdef __NR_poll
+  allow_nr(__NR_poll);
+#endif
+  allow_nr(__NR_ppoll);
+#ifdef __NR_epoll_wait
+  allow_nr(__NR_epoll_wait);
+#endif
+  allow_nr(__NR_epoll_pwait);
+  allow_nr(__NR_epoll_ctl);
+  allow_nr(__NR_eventfd2);
+  allow_nr(__NR_mmap);
+  allow_nr(__NR_munmap);
+  allow_nr(__NR_mprotect);
+  allow_nr(__NR_mremap);
+  allow_nr(__NR_brk);
+  allow_nr(__NR_madvise);
+  allow_nr(__NR_clone);
+#ifdef __NR_clone3
+  allow_nr(__NR_clone3);
+#endif
+  allow_nr(__NR_futex);
+  allow_nr(__NR_set_robust_list);
+  allow_nr(__NR_get_robust_list);
+#ifdef __NR_rseq
+  allow_nr(__NR_rseq);
+#endif
+  allow_nr(__NR_sched_yield);
+  allow_nr(__NR_sched_getaffinity);
+  allow_nr(__NR_getpid);
+  allow_nr(__NR_gettid);
+  allow_nr(__NR_set_tid_address);
+  allow_nr(__NR_rt_sigaction);
+  allow_nr(__NR_rt_sigprocmask);
+  allow_nr(__NR_rt_sigreturn);
+  allow_nr(__NR_tgkill);
+  allow_nr(__NR_tkill);
+  allow_nr(__NR_clock_gettime);
+  allow_nr(__NR_clock_nanosleep);
+  allow_nr(__NR_nanosleep);
+  allow_nr(__NR_restart_syscall);
+  allow_nr(__NR_exit);
+  allow_nr(__NR_exit_group);
+
+  // 4. Restricted SYS_prctl: only PR_SET_NAME (15), PR_GET_NAME (16), PR_SCHED_CORE (62)
+  // Layout [0..6]: [0]=JEQ(jf=6->next block), [1]=LD, [2..4]=JEQ(->[6]), [5]=KILL, [6]=ALLOW
+  emit(BPF_JMP | BPF_JEQ | BPF_K, 0, 6, __NR_prctl);
+  emit(BPF_LD | BPF_W | BPF_ABS, 0, 0,
+       (uint32_t)offsetof(struct seccomp_data, args[0]));
+  emit(BPF_JMP | BPF_JEQ | BPF_K, 3, 0, PR_SET_NAME);
+  emit(BPF_JMP | BPF_JEQ | BPF_K, 2, 0, PR_GET_NAME);
+  emit(BPF_JMP | BPF_JEQ | BPF_K, 1, 0, PR_SCHED_CORE);
+  emit(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_KILL_PROCESS);
+  emit(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW);
+
+  // 5. Restricted SYS_ioctl: allow ONLY KVM (type 0xAE), UFFD (type 0xAA), or TCGETS (0x5401)
+  // Layout [0..7]: [0]=JEQ(jf=7->default KILL), [1]=LD, [2]=JEQ TCGETS(->[7]),
+  //                [3]=AND 0xFF00, [4]=JEQ KVM(->[7]), [5]=JEQ UFFD(->[7]), [6]=KILL, [7]=ALLOW
+  emit(BPF_JMP | BPF_JEQ | BPF_K, 0, 7, __NR_ioctl);
+  emit(BPF_LD | BPF_W | BPF_ABS, 0, 0,
+       (uint32_t)offsetof(struct seccomp_data, args[1]));
+  emit(BPF_JMP | BPF_JEQ | BPF_K, 4, 0, 0x5401U); // TCGETS
+  emit(BPF_ALU | BPF_AND | BPF_K, 0, 0, 0xFF00U);
+  emit(BPF_JMP | BPF_JEQ | BPF_K, 2, 0, 0xAE00U); // KVMIO
+  emit(BPF_JMP | BPF_JEQ | BPF_K, 1, 0, 0xAA00U); // UFFDIO
+  emit(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_KILL_PROCESS);
+  emit(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW);
+
+  // Default deny: kill process on any disallowed syscall
+  emit(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_KILL_PROCESS);
+
+  struct sock_fprog prog = {};
+  prog.len = (unsigned short)f.size();
+  prog.filter = f.data();
+
+  if (syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC,
+              &prog) < 0) {
+    if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) < 0) {
+      perror("seccomp(SECCOMP_SET_MODE_FILTER)");
+      return false;
+    }
+  }
+  printf("[VMM] seccomp-bpf enabled (TSYNC, %u instructions, KILL_PROCESS)\n",
+         (unsigned)f.size());
+  return true;
+}
+
+bool Vmm::apply_jail() {
+  if (!use_jail_ && !use_seccomp_ && !use_landlock_)
+    return true;
+
+  // 1. Drop root privileges (keep already-open KVM, disk, and TAP FDs)
+  if (use_jail_ && geteuid() == 0) {
+    if (setgroups(0, nullptr) < 0) {
+      perror("setgroups");
+      return false;
+    }
+    if (setresgid(jail_gid_, jail_gid_, jail_gid_) < 0) {
+      perror("setresgid");
+      return false;
+    }
+    if (setresuid(jail_uid_, jail_uid_, jail_uid_) < 0) {
+      perror("setresuid");
+      return false;
+    }
+    if (getuid() != jail_uid_ || geteuid() != jail_uid_ ||
+        getgid() != jail_gid_ || getegid() != jail_gid_) {
+      fprintf(stderr, "[VMM] privilege drop verification failed\n");
+      return false;
+    }
+    printf("[VMM] dropped privileges to uid=%u gid=%u\n", (unsigned)jail_uid_,
+           (unsigned)jail_gid_);
+  }
+
+  // 2. Irreversibly forbid privilege escalation
+  if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0) {
+    perror("prctl(PR_SET_NO_NEW_PRIVS)");
+    return false;
+  }
+
+  // 3. Apply Landlock filesystem deny-all sandbox
+  if (use_landlock_) {
+    if (!apply_landlock_deny_all())
+      return false;
+  }
+
+  // 4. Install strict Seccomp-BPF allowlist across all threads
+  if (use_seccomp_) {
+    if (!install_seccomp_filter())
+      return false;
+  }
+
+  return true;
+}
 
 // ---------------------------------------------------------------------------
 // Implementation -- Setup
 // ---------------------------------------------------------------------------
 
+void Vmm::set_irq_line(uint32_t irq_num, int level) {
+  struct kvm_irq_level irq = {};
+#if defined(__aarch64__)
+  irq.irq = (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT) |
+            (0 << KVM_ARM_IRQ_VCPU_SHIFT) | (irq_num & KVM_ARM_IRQ_NUM_MASK);
+#else
+  irq.irq = irq_num;
+#endif
+  irq.level = level;
+  ioctl(vm_fd_, KVM_IRQ_LINE, &irq);
+}
+
+uint8_t *Vmm::gpa_to_hva(uint64_t gpa, size_t len) const {
+  if (!ram_ || len == 0)
+    return nullptr;
+  if (gpa + len < gpa)
+    return nullptr;
+#if defined(__x86_64__)
+  if (gpa < low_ram_bytes_ && gpa + len <= low_ram_bytes_)
+    return (uint8_t *)ram_ + gpa;
+  if (high_ram_bytes_ > 0 && gpa >= HIGH_RAM_BASE &&
+      (gpa - HIGH_RAM_BASE) + len <= high_ram_bytes_)
+    return (uint8_t *)ram_ + low_ram_bytes_ + (gpa - HIGH_RAM_BASE);
+  return nullptr;
+#else
+  if (gpa >= RAM_BASE_GPA && (gpa - RAM_BASE_GPA) + len <= ram_bytes_)
+    return (uint8_t *)ram_ + (gpa - RAM_BASE_GPA);
+  return nullptr;
+#endif
+}
+
+void Vmm::append_cmdline(const char *extra) {
+  if (!extra || !extra[0])
+    return;
+  size_t cur = strlen(cmdline_);
+  if (cur > 0 && cur + 1 < sizeof(cmdline_) && cmdline_[cur - 1] != ' ') {
+    cmdline_[cur++] = ' ';
+    cmdline_[cur] = '\0';
+  }
+  strncat(cmdline_, extra, sizeof(cmdline_) - cur - 1);
+}
+
+void Vmm::set_cmdline(const char *cmd) {
+  if (!cmd)
+    return;
+  snprintf(cmdline_, sizeof(cmdline_), "%s", cmd);
+}
+
+#if defined(__x86_64__)
+static uint32_t log2_ceil_u32(uint32_t n) {
+  uint32_t bits = 0;
+  uint32_t v = (n > 0) ? (n - 1) : 0;
+  while (v > 0) {
+    bits++;
+    v >>= 1;
+  }
+  return bits;
+}
+
+struct kvm_cpuid2 *Vmm::build_vcpu_cpuid(int vcpu_id) const {
+  if (!cpuid_)
+    return nullptr;
+  size_t sz = sizeof(kvm_cpuid2) + cpuid_->nent * sizeof(kvm_cpuid_entry2);
+  auto *out = (struct kvm_cpuid2 *)calloc(1, sz);
+  if (!out)
+    return nullptr;
+  memcpy(out, cpuid_, sz);
+
+  uint32_t ncpus = (uint32_t)num_vcpus_;
+  uint32_t pkg_shift = log2_ceil_u32(ncpus);
+  bool has_tsc_deadline =
+      (kvm_fd_ >= 0 && ioctl(kvm_fd_, KVM_CHECK_EXTENSION, KVM_CAP_TSC_DEADLINE_TIMER) > 0);
+  for (uint32_t i = 0; i < out->nent; i++) {
+    auto &e = out->entries[i];
+    if (e.function == 0x1) {
+      e.ebx = (e.ebx & 0x0000ffffU) | (ncpus << 16) | ((uint32_t)vcpu_id << 24);
+      e.ecx |= (1U << 31); // Hypervisor present (enables KVM paravirt / kvm-clock)
+      if (has_tsc_deadline)
+        e.ecx |= (1U << 24); // X86_FEATURE_TSC_DEADLINE_TIMER
+      if (ncpus > 1)
+        e.edx |= (1U << 28); // HTT (multi-processor logical count valid)
+    } else if (e.function == 0x4) {
+      if ((e.eax & 0x1fU) != 0) {
+        e.eax = (e.eax & 0x03ffffffU) | ((ncpus - 1) << 26);
+      }
+    } else if (e.function == 0xb || e.function == 0x1f) {
+      e.edx = (uint32_t)vcpu_id;
+      if (e.index == 0) {
+        e.eax = 0;
+        e.ebx = 1;
+        e.ecx = (1U << 8) | 0U; // SMT level
+      } else if (e.index == 1) {
+        e.eax = pkg_shift;
+        e.ebx = ncpus;
+        e.ecx = (2U << 8) | 1U; // Core level
+      } else {
+        e.eax = 0;
+        e.ebx = 0;
+        e.ecx = e.index;
+      }
+    } else if (e.function == 0x8000001e) {
+      e.eax = (uint32_t)vcpu_id;
+      e.ebx = (e.ebx & ~0xffU) | ((uint32_t)vcpu_id & 0xffU);
+    }
+  }
+  return out;
+}
+#endif
+
+#if defined(__x86_64__)
 bool Vmm::query_msr_list() {
   size_t sz = sizeof(struct kvm_msr_list) + MAX_MSRS * sizeof(uint32_t);
   auto *list = (struct kvm_msr_list *)calloc(1, sz);
@@ -43,6 +430,75 @@ bool Vmm::query_msr_list() {
   free(list);
   return true;
 }
+#elif defined(__aarch64__)
+bool Vmm::setup_vgic() {
+  struct kvm_create_device cd = {};
+  cd.type = KVM_DEV_TYPE_ARM_VGIC_V3;
+  if (ioctl(vm_fd_, KVM_CREATE_DEVICE, &cd) == 0) {
+    vgic_fd_ = cd.fd;
+    vgic_type_ = KVM_DEV_TYPE_ARM_VGIC_V3;
+  } else {
+    cd = {};
+    cd.type = KVM_DEV_TYPE_ARM_VGIC_V2;
+    if (ioctl(vm_fd_, KVM_CREATE_DEVICE, &cd) < 0) {
+      perror("KVM_CREATE_DEVICE (VGIC)");
+      return false;
+    }
+    vgic_fd_ = cd.fd;
+    vgic_type_ = KVM_DEV_TYPE_ARM_VGIC_V2;
+  }
+
+  uint32_t nr_irqs = 64; // 32 internal (SGI+PPI) + 32 SPIs
+  struct kvm_device_attr nr_attr = {};
+  nr_attr.group = KVM_DEV_ARM_VGIC_GRP_NR_IRQS;
+  nr_attr.addr = (uint64_t)&nr_irqs;
+  if (ioctl(vgic_fd_, KVM_SET_DEVICE_ATTR, &nr_attr) < 0) {
+    perror("VGIC_GRP_NR_IRQS");
+    return false;
+  }
+
+  uint64_t dist_gpa = ARM64_GIC_DIST_GPA;
+  struct kvm_device_attr dist_attr = {};
+  dist_attr.group = KVM_DEV_ARM_VGIC_GRP_ADDR;
+  dist_attr.attr = KVM_VGIC_V2_ADDR_TYPE_DIST; // same value (0) for V3 DIST
+  dist_attr.addr = (uint64_t)&dist_gpa;
+  if (ioctl(vgic_fd_, KVM_SET_DEVICE_ATTR, &dist_attr) < 0) {
+    perror("VGIC_ADDR_DIST");
+    return false;
+  }
+
+  if (vgic_type_ == KVM_DEV_TYPE_ARM_VGIC_V3) {
+    uint64_t redist_gpa = ARM64_GIC_REDIST_GPA;
+    struct kvm_device_attr redist_attr = {};
+    redist_attr.group = KVM_DEV_ARM_VGIC_GRP_ADDR;
+    redist_attr.attr = KVM_VGIC_V3_ADDR_TYPE_REDIST;
+    redist_attr.addr = (uint64_t)&redist_gpa;
+    if (ioctl(vgic_fd_, KVM_SET_DEVICE_ATTR, &redist_attr) < 0) {
+      perror("VGIC_ADDR_REDIST");
+      return false;
+    }
+  } else {
+    uint64_t cpu_gpa = ARM64_GIC_CPU_GPA;
+    struct kvm_device_attr cpu_attr = {};
+    cpu_attr.group = KVM_DEV_ARM_VGIC_GRP_ADDR;
+    cpu_attr.attr = KVM_VGIC_V2_ADDR_TYPE_CPU;
+    cpu_attr.addr = (uint64_t)&cpu_gpa;
+    if (ioctl(vgic_fd_, KVM_SET_DEVICE_ATTR, &cpu_attr) < 0) {
+      perror("VGIC_ADDR_CPU");
+      return false;
+    }
+  }
+
+  struct kvm_device_attr init_attr = {};
+  init_attr.group = KVM_DEV_ARM_VGIC_GRP_CTRL;
+  init_attr.attr = KVM_DEV_ARM_VGIC_CTRL_INIT;
+  if (ioctl(vgic_fd_, KVM_SET_DEVICE_ATTR, &init_attr) < 0) {
+    perror("VGIC_CTRL_INIT");
+    return false;
+  }
+  return true;
+}
+#endif
 
 bool Vmm::init(bool zero_ram) {
   DBG("init: ram_mb=%zu zero_ram=%d", ram_mb_, zero_ram);
@@ -61,8 +517,10 @@ bool Vmm::init(bool zero_ram) {
     return false;
   }
 
+#if defined(__x86_64__)
   if (!query_msr_list())
     return false;
+#endif
 
   // ioctl: KVM_CREATE_VM
   // Description: Creates a new virtual machine instance and returns a VM file descriptor.
@@ -75,6 +533,7 @@ bool Vmm::init(bool zero_ram) {
     return false;
   }
 
+#if defined(__x86_64__)
   // ioctl: KVM_CREATE_IRQCHIP
   // Description: Creates an in-kernel virtual interrupt controller.
   // Arch Support: x86 (PIC + IOAPIC + Local APIC), ARM/ARM64 (vGICv2), s390.
@@ -97,55 +556,115 @@ bool Vmm::init(bool zero_ram) {
     perror("KVM_CREATE_PIT2");
     return false;
   }
+#endif
 
-  // Allocate guest RAM via memfd so we can share it with virtiofsd.
-  // Try hugetlb if requested (2MB pages = fewer faults), fall back to regular.
-  if (use_hugetlb_) {
-    ram_memfd_ = memfd_create("guest_ram", MFD_CLOEXEC | MFD_HUGETLB);
+  // Allocate guest RAM: anonymous 2M-aligned for THP (when virtiofsd isn't needed),
+  // or memfd (shared with virtiofsd, with optional hugetlb / 2M-aligned THP).
+  constexpr size_t ALIGN_2M = (2ULL << 20);
+  auto mmap_2m_aligned = [&](int flags, int fd) -> void * {
+    size_t reserve_sz = ram_bytes_ + ALIGN_2M;
+    void *raw = mmap(nullptr, reserve_sz, PROT_NONE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw == MAP_FAILED)
+      return MAP_FAILED;
+    uintptr_t raw_addr = (uintptr_t)raw;
+    uintptr_t aligned = (raw_addr + ALIGN_2M - 1) & ~(ALIGN_2M - 1);
+    size_t prefix = aligned - raw_addr;
+    size_t suffix = (raw_addr + reserve_sz) - (aligned + ram_bytes_);
+    if (prefix > 0)
+      munmap((void *)raw_addr, prefix);
+    if (suffix > 0)
+      munmap((void *)(aligned + ram_bytes_), suffix);
+    void *p = mmap((void *)aligned, ram_bytes_, PROT_READ | PROT_WRITE,
+                   flags | MAP_FIXED, fd, 0);
+    if (p == MAP_FAILED) {
+      munmap((void *)aligned, ram_bytes_);
+      return MAP_FAILED;
+    }
+    return p;
+  };
+
+  if (use_anon_ram_ && !use_hugetlb_) {
+    if (use_thp_) {
+      ram_ = mmap_2m_aligned(MAP_PRIVATE | MAP_ANONYMOUS, -1);
+    } else {
+      ram_ = mmap(nullptr, ram_bytes_, PROT_READ | PROT_WRITE,
+                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    }
+    if (ram_ == MAP_FAILED) {
+      perror("mmap anon ram");
+      return false;
+    }
+  } else {
+    // Allocate guest RAM via memfd so we can share it with virtiofsd.
+    // Try hugetlb if requested (2MB pages = fewer faults), fall back to regular.
+    if (use_hugetlb_) {
+      ram_memfd_ = memfd_create("guest_ram", MFD_CLOEXEC | MFD_HUGETLB);
+      if (ram_memfd_ < 0) {
+        DBG("init: hugetlb memfd failed, falling back to regular");
+        use_hugetlb_ = false;
+      }
+    }
+    if (ram_memfd_ < 0)
+      ram_memfd_ = memfd_create("guest_ram", MFD_CLOEXEC);
     if (ram_memfd_ < 0) {
-      DBG("init: hugetlb memfd failed, falling back to regular");
-      use_hugetlb_ = false;
+      perror("memfd_create");
+      return false;
+    }
+    if (ftruncate(ram_memfd_, ram_bytes_) < 0) {
+      perror("ftruncate memfd");
+      return false;
+    }
+    if (use_thp_ && !use_hugetlb_) {
+      ram_ = mmap_2m_aligned(MAP_SHARED, ram_memfd_);
+    } else {
+      ram_ = mmap(nullptr, ram_bytes_, PROT_READ | PROT_WRITE, MAP_SHARED,
+                  ram_memfd_, 0);
+    }
+    if (ram_ == MAP_FAILED) {
+      perror("mmap ram");
+      return false;
     }
   }
-  if (ram_memfd_ < 0)
-    ram_memfd_ = memfd_create("guest_ram", MFD_CLOEXEC);
-  if (ram_memfd_ < 0) {
-    perror("memfd_create");
-    return false;
-  }
-  if (ftruncate(ram_memfd_, ram_bytes_) < 0) {
-    perror("ftruncate memfd");
-    return false;
-  }
-  ram_ = mmap(nullptr, ram_bytes_, PROT_READ | PROT_WRITE, MAP_SHARED,
-              ram_memfd_, 0);
-  if (ram_ == MAP_FAILED) {
-    perror("mmap ram");
-    return false;
+  if (use_thp_ && !use_hugetlb_) {
+    if (madvise(ram_, ram_bytes_, MADV_HUGEPAGE) < 0) {
+      perror("madvise MADV_HUGEPAGE");
+    }
   }
   if (zero_ram)
     memset(ram_, 0, ram_bytes_);
-  DBG("init: ram=%p memfd=%d size=%zuMB hugetlb=%d", ram_, ram_memfd_,
-      ram_bytes_ >> 20, use_hugetlb_);
+  DBG("init: ram=%p memfd=%d size=%zuMB hugetlb=%d thp=%d anon=%d", ram_,
+      ram_memfd_, ram_bytes_ >> 20, use_hugetlb_, use_thp_, use_anon_ram_);
+
+  if (!enable_core_scheduling())
+    return false;
 
   if (use_uffd_ && !midway_uffd_ && !init_uffd()) {
     DBG("init: userfaultfd init failed, falling back to memcpy restore");
     use_uffd_ = false;
   }
 
-  if (!set_memslot(0, 0, ram_, ram_bytes_))
-    return false;
-
-  // ioctl: KVM_CREATE_VCPU
-  // Description: Instantiates a virtual CPU (vCPU) thread within the VM and returns its fd.
-  // Arch Support: All KVM architectures (x86, arm64, riscv, s390, etc.).
-  // Important Notes: VM ioctl. Takes integer vCPU ID (0 for single-vCPU micro-VM). Each vCPU
-  // runs on its own host thread. Maximum vCPU count can be queried via KVM_CAP_MAX_VCPUS.
-  vcpu_fd_ = ioctl(vm_fd_, KVM_CREATE_VCPU, 0);
-  if (vcpu_fd_ < 0) {
-    perror("KVM_CREATE_VCPU");
-    return false;
+#if defined(__x86_64__)
+  if (ram_bytes_ > LOW_RAM_LIMIT) {
+    low_ram_bytes_ = LOW_RAM_LIMIT;
+    high_ram_bytes_ = ram_bytes_ - LOW_RAM_LIMIT;
+  } else {
+    low_ram_bytes_ = ram_bytes_;
+    high_ram_bytes_ = 0;
   }
+  if (!set_memslot(0, RAM_BASE_GPA, ram_, low_ram_bytes_))
+    return false;
+  if (high_ram_bytes_ > 0) {
+    if (!set_memslot(1, HIGH_RAM_BASE, (uint8_t *)ram_ + low_ram_bytes_,
+                     high_ram_bytes_))
+      return false;
+  }
+#else
+  low_ram_bytes_ = ram_bytes_;
+  high_ram_bytes_ = 0;
+  if (!set_memslot(0, RAM_BASE_GPA, ram_, ram_bytes_))
+    return false;
+#endif
 
   // ioctl: KVM_GET_VCPU_MMAP_SIZE
   // Description: Returns the size in bytes of the vCPU execution control block ('struct kvm_run').
@@ -153,26 +672,60 @@ bool Vmm::init(bool zero_ram) {
   // Important Notes: System ioctl. The returned byte size is mmap'd against each vcpu_fd to
   // inspect VM exit reasons, exchange I/O port data, and coordinate run states.
   run_mmap_sz_ = ioctl(kvm_fd_, KVM_GET_VCPU_MMAP_SIZE, 0);
-  kvm_run_ = (struct kvm_run *)mmap(
-      nullptr, run_mmap_sz_, PROT_READ | PROT_WRITE, MAP_SHARED, vcpu_fd_, 0);
-  if (kvm_run_ == MAP_FAILED) {
-    perror("mmap kvm_run");
-    return false;
+
+  vcpus_.resize(num_vcpus_);
+  for (int i = 0; i < num_vcpus_; i++) {
+    vcpus_[i].id = i;
+    // ioctl: KVM_CREATE_VCPU
+    // Description: Instantiates a virtual CPU (vCPU) thread within the VM and returns its fd.
+    vcpus_[i].fd = ioctl(vm_fd_, KVM_CREATE_VCPU, i);
+    if (vcpus_[i].fd < 0) {
+      perror("KVM_CREATE_VCPU");
+      return false;
+    }
+    vcpus_[i].run = (struct kvm_run *)mmap(
+        nullptr, run_mmap_sz_, PROT_READ | PROT_WRITE, MAP_SHARED, vcpus_[i].fd, 0);
+    if (vcpus_[i].run == MAP_FAILED) {
+      vcpus_[i].run = nullptr;
+      perror("mmap kvm_run");
+      return false;
+    }
   }
 
+#if defined(__x86_64__)
   int nent = 256;
   cpuid_ = (struct kvm_cpuid2 *)calloc(1, sizeof(kvm_cpuid2) +
                                               nent * sizeof(kvm_cpuid_entry2));
   cpuid_->nent = nent;
   // ioctl: KVM_GET_SUPPORTED_CPUID
   // Description: Queries CPUID leaves and feature bits supported by KVM on the host CPU.
-  // Arch Support: x86 only.
-  // Important Notes: System ioctl. Returns hardware-supported and hypervisor-emulated CPUID
-  // functions. The result is filtered or passed directly to the vCPU via KVM_SET_CPUID2.
   if (ioctl(kvm_fd_, KVM_GET_SUPPORTED_CPUID, cpuid_) < 0) {
     perror("KVM_GET_SUPPORTED_CPUID");
     return false;
   }
+  for (int i = 0; i < num_vcpus_; i++) {
+    vcpus_[i].cpuid = build_vcpu_cpuid(i);
+    if (!vcpus_[i].cpuid)
+      return false;
+  }
+#elif defined(__aarch64__)
+  for (int i = 0; i < num_vcpus_; i++) {
+    struct kvm_vcpu_init vcpu_init = {};
+    if (ioctl(vm_fd_, KVM_ARM_PREFERRED_TARGET, &vcpu_init) < 0) {
+      perror("KVM_ARM_PREFERRED_TARGET");
+      return false;
+    }
+    vcpu_init.features[0] |= (1U << KVM_ARM_VCPU_PSCI_0_2);
+    if (i > 0)
+      vcpu_init.features[0] |= (1U << KVM_ARM_VCPU_POWER_OFF);
+    if (ioctl(vcpus_[i].fd, KVM_ARM_VCPU_INIT, &vcpu_init) < 0) {
+      perror("KVM_ARM_VCPU_INIT");
+      return false;
+    }
+  }
+  if (!setup_vgic())
+    return false;
+#endif
 
   return true;
 }
@@ -196,32 +749,68 @@ bool Vmm::set_memslot(uint32_t slot, uint64_t gpa, void *hva, size_t len) {
 }
 
 int Vmm::read_file(const char *path, void **buf, size_t *len) {
-  int fd = open(path, O_RDONLY);
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
   if (fd < 0)
     return -1;
   struct stat st;
-  if (fstat(fd, &st) < 0) {
+  if (fstat(fd, &st) < 0 || st.st_size <= 0 || st.st_size > (512LL << 20)) {
     close(fd);
     return -1;
   }
-  *buf = malloc(st.st_size);
-  *len = ::read(fd, *buf, st.st_size);
+  size_t fsz = (size_t)st.st_size;
+  void *mem = malloc(fsz);
+  if (!mem) {
+    close(fd);
+    return -1;
+  }
+  size_t done = 0;
+  while (done < fsz) {
+    ssize_t n = ::read(fd, (uint8_t *)mem + done, fsz - done);
+    if (n < 0) {
+      if (errno == EINTR)
+        continue;
+      free(mem);
+      close(fd);
+      return -1;
+    }
+    if (n == 0)
+      break;
+    done += (size_t)n;
+  }
   close(fd);
-  return (*len == (size_t)st.st_size) ? 0 : -1;
+  if (done != fsz) {
+    free(mem);
+    return -1;
+  }
+  *buf = mem;
+  *len = fsz;
+  return 0;
 }
 
 // ---------------------------------------------------------------------------
-// BIOS / boot
+// BIOS / FDT / boot
 // ---------------------------------------------------------------------------
+
+#if defined(__x86_64__)
+static uint8_t table_checksum(const void *buf, size_t len) {
+  const auto *p = (const uint8_t *)buf;
+  uint8_t sum = 0;
+  for (size_t i = 0; i < len; i++)
+    sum = (uint8_t)(sum + p[i]);
+  return (uint8_t)(0 - sum);
+}
 
 bool Vmm::setup_bios() {
   memset(gpa_ptr(BDA_START), 0, BDA_END - BDA_START + 1);
   memset(gpa_ptr(EBDA_START), 0, EBDA_END - EBDA_START + 1);
+  memset(gpa_ptr(ACPI_TABLES_BEGIN), 0, ACPI_TABLES_SIZE);
   memset(gpa_ptr(MB_BIOS_BEGIN), 0, MB_BIOS_SIZE);
   memset(gpa_ptr(VGA_ROM_BEGIN), 0, VGA_ROM_END - VGA_ROM_BEGIN + 1);
   memcpy(gpa_ptr(MB_BIOS_BEGIN), bios_rom, bios_rom_size);
   setup_e820();
   setup_vga_rom();
+  setup_mptable();
+  setup_acpi();
 
   struct real_intr_desc fake = {
       .offset = BIOS_OFFSET__bios_intfake,
@@ -254,8 +843,11 @@ void Vmm::setup_e820() {
   unsigned i = 0;
   m[i++] = {REAL_MODE_IVT_BEGIN, EBDA_START - REAL_MODE_IVT_BEGIN, E820_RAM};
   m[i++] = {EBDA_START, VGA_RAM_BEGIN - EBDA_START, E820_RESERVED};
-  m[i++] = {MB_BIOS_BEGIN, MB_BIOS_SIZE, E820_RESERVED};
-  m[i++] = {BZ_KERNEL_START, ram_bytes_ - BZ_KERNEL_START, E820_RAM};
+  m[i++] = {ACPI_TABLES_BEGIN, ACPI_TABLES_SIZE + MB_BIOS_SIZE, E820_RESERVED};
+  m[i++] = {BZ_KERNEL_START, low_ram_bytes_ - BZ_KERNEL_START, E820_RAM};
+  if (high_ram_bytes_ > 0) {
+    m[i++] = {HIGH_RAM_BASE, high_ram_bytes_, E820_RAM};
+  }
   e820->nr_map = i;
 }
 
@@ -268,11 +860,520 @@ void Vmm::setup_vga_rom() {
   mode[1] = 0xffff;
 }
 
+void Vmm::setup_mptable() {
+  struct __attribute__((packed)) MpFloatPtr {
+    char sig[4];
+    uint32_t physptr;
+    uint8_t length;
+    uint8_t spec;
+    uint8_t checksum;
+    uint8_t feature[5];
+  };
+  struct __attribute__((packed)) MpConfigHdr {
+    char sig[4];
+    uint16_t length;
+    uint8_t spec;
+    uint8_t checksum;
+    char oem[8];
+    char product[12];
+    uint32_t oemptr;
+    uint16_t oemsize;
+    uint16_t entry_count;
+    uint32_t lapic_addr;
+    uint16_t ext_len;
+    uint8_t ext_checksum;
+    uint8_t reserved;
+  };
+  struct __attribute__((packed)) MpProcEntry {
+    uint8_t type;
+    uint8_t apicid;
+    uint8_t apicver;
+    uint8_t cpuflag;
+    uint32_t cpufeature;
+    uint32_t featureflag;
+    uint32_t reserved[2];
+  };
+  struct __attribute__((packed)) MpBusEntry {
+    uint8_t type;
+    uint8_t busid;
+    char bustype[6];
+  };
+  struct __attribute__((packed)) MpIoApicEntry {
+    uint8_t type;
+    uint8_t apicid;
+    uint8_t apicver;
+    uint8_t flags;
+    uint32_t apicaddr;
+  };
+  struct __attribute__((packed)) MpIntSrcEntry {
+    uint8_t type;
+    uint8_t irqtype;
+    uint16_t irqflag;
+    uint8_t srcbus;
+    uint8_t srcbusirq;
+    uint8_t dstapic;
+    uint8_t dstirq;
+  };
+
+  uint8_t *base = gpa_to_hva(MPTABLE_ADDR, 0x1000);
+  if (!base)
+    return;
+  auto *mpf = (MpFloatPtr *)base;
+  memset(mpf, 0, sizeof(*mpf));
+  memcpy(mpf->sig, "_MP_", 4);
+  mpf->physptr = (uint32_t)(MPTABLE_ADDR + sizeof(MpFloatPtr));
+  mpf->length = 1; // 16 bytes
+  mpf->spec = 4;   // MP 1.4
+  mpf->checksum = table_checksum(mpf, sizeof(*mpf));
+
+  auto *hdr = (MpConfigHdr *)(base + sizeof(MpFloatPtr));
+  uint8_t *cur = (uint8_t *)(hdr + 1);
+  uint16_t entries = 0;
+
+  uint8_t ioapic_id = (uint8_t)(num_vcpus_ < 254 ? num_vcpus_ : 254);
+
+  // Processors
+  for (int i = 0; i < num_vcpus_; i++) {
+    auto *cpu = (MpProcEntry *)cur;
+    memset(cpu, 0, sizeof(*cpu));
+    cpu->type = 0;
+    cpu->apicid = (uint8_t)i;
+    cpu->apicver = 0x14;
+    cpu->cpuflag = (uint8_t)(0x01 | (i == 0 ? 0x02 : 0x00));
+    cpu->cpufeature = 0x00000600;
+    cpu->featureflag = 0x00000201;
+    cur += sizeof(*cpu);
+    entries++;
+  }
+
+  // ISA bus (bus 0)
+  {
+    auto *bus = (MpBusEntry *)cur;
+    memset(bus, 0, sizeof(*bus));
+    bus->type = 1;
+    bus->busid = 0;
+    memcpy(bus->bustype, "ISA   ", 6);
+    cur += sizeof(*bus);
+    entries++;
+  }
+
+  // I/O APIC
+  {
+    auto *ioa = (MpIoApicEntry *)cur;
+    memset(ioa, 0, sizeof(*ioa));
+    ioa->type = 2;
+    ioa->apicid = ioapic_id;
+    ioa->apicver = 0x11;
+    ioa->flags = 0x01;
+    ioa->apicaddr = 0xFEC00000U;
+    cur += sizeof(*ioa);
+    entries++;
+  }
+
+  // ISA interrupt assignments (IRQ 0 -> IOAPIC pin 2, skip cascade IRQ 2)
+  for (int irq = 0; irq < 16; irq++) {
+    if (irq == 2)
+      continue;
+    auto *src = (MpIntSrcEntry *)cur;
+    memset(src, 0, sizeof(*src));
+    src->type = 3;
+    src->irqtype = 0; // INT
+    src->irqflag = 0; // conforms to ISA
+    src->srcbus = 0;
+    src->srcbusirq = (uint8_t)irq;
+    src->dstapic = ioapic_id;
+    src->dstirq = (uint8_t)(irq == 0 ? 2 : irq);
+    cur += sizeof(*src);
+    entries++;
+  }
+
+  // Local APIC ExtINT (LINT0) and NMI (LINT1)
+  {
+    auto *l0 = (MpIntSrcEntry *)cur;
+    memset(l0, 0, sizeof(*l0));
+    l0->type = 4;
+    l0->irqtype = 3; // ExtINT
+    l0->dstapic = 0xFF;
+    l0->dstirq = 0;
+    cur += sizeof(*l0);
+    entries++;
+
+    auto *l1 = (MpIntSrcEntry *)cur;
+    memset(l1, 0, sizeof(*l1));
+    l1->type = 4;
+    l1->irqtype = 1; // NMI
+    l1->dstapic = 0xFF;
+    l1->dstirq = 1;
+    cur += sizeof(*l1);
+    entries++;
+  }
+
+  memset(hdr, 0, sizeof(*hdr));
+  memcpy(hdr->sig, "PCMP", 4);
+  hdr->length = (uint16_t)(cur - (uint8_t *)hdr);
+  hdr->spec = 4;
+  memcpy(hdr->oem, "VMTAINER", 8);
+  memcpy(hdr->product, "KVM         ", 12);
+  hdr->entry_count = entries;
+  hdr->lapic_addr = 0xFEE00000U;
+  hdr->checksum = table_checksum(hdr, hdr->length);
+}
+
+void Vmm::setup_acpi() {
+  struct __attribute__((packed)) AcpiSdtHdr {
+    char sig[4];
+    uint32_t length;
+    uint8_t revision;
+    uint8_t checksum;
+    char oem_id[6];
+    char oem_table_id[8];
+    uint32_t oem_revision;
+    char creator_id[4];
+    uint32_t creator_revision;
+  };
+  struct __attribute__((packed)) AcpiRsdp {
+    char sig[8];
+    uint8_t checksum;
+    char oem_id[6];
+    uint8_t revision;
+    uint32_t rsdt_addr;
+    uint32_t length;
+    uint64_t xsdt_addr;
+    uint8_t ext_checksum;
+    uint8_t reserved[3];
+  };
+  struct __attribute__((packed)) AcpiGas {
+    uint8_t space_id;
+    uint8_t bit_width;
+    uint8_t bit_offset;
+    uint8_t access_size;
+    uint64_t address;
+  };
+  struct __attribute__((packed)) AcpiMadtHdr {
+    AcpiSdtHdr hdr;
+    uint32_t lapic_addr;
+    uint32_t flags;
+  };
+  struct __attribute__((packed)) AcpiMadtLapic {
+    uint8_t type;
+    uint8_t length;
+    uint8_t processor_id;
+    uint8_t apic_id;
+    uint32_t flags;
+  };
+  struct __attribute__((packed)) AcpiMadtIoApic {
+    uint8_t type;
+    uint8_t length;
+    uint8_t ioapic_id;
+    uint8_t reserved;
+    uint32_t ioapic_addr;
+    uint32_t gsi_base;
+  };
+  struct __attribute__((packed)) AcpiMadtIso {
+    uint8_t type;
+    uint8_t length;
+    uint8_t bus;
+    uint8_t source;
+    uint32_t gsi;
+    uint16_t flags;
+  };
+  struct __attribute__((packed)) AcpiMadtNmi {
+    uint8_t type;
+    uint8_t length;
+    uint8_t acpi_processor_uid;
+    uint16_t flags;
+    uint8_t lint;
+  };
+
+  auto fill_hdr = [](AcpiSdtHdr *h, const char *sig, uint32_t len, uint8_t rev) {
+    memset(h, 0, sizeof(*h));
+    memcpy(h->sig, sig, 4);
+    h->length = len;
+    h->revision = rev;
+    memcpy(h->oem_id, "VMTNR ", 6);
+    memcpy(h->oem_table_id, "VMTAINER", 8);
+    h->oem_revision = 1;
+    memcpy(h->creator_id, "VMTN", 4);
+    h->creator_revision = 1;
+  };
+
+  uint8_t *acpi_base = gpa_to_hva(ACPI_TABLES_BEGIN, ACPI_TABLES_SIZE);
+  if (!acpi_base)
+    return;
+
+  uint64_t cur_gpa = ACPI_TABLES_BEGIN;
+  auto alloc_tbl = [&](size_t sz) -> uint64_t {
+    cur_gpa = (cur_gpa + 15ULL) & ~15ULL;
+    uint64_t g = cur_gpa;
+    cur_gpa += sz;
+    return g;
+  };
+  auto acpi_ptr = [&](uint64_t gpa) -> uint8_t * {
+    return acpi_base + (gpa - ACPI_TABLES_BEGIN);
+  };
+
+  // Reserve RSDP at ACPI_TABLES_BEGIN
+  uint64_t rsdp_gpa = alloc_tbl(sizeof(AcpiRsdp));
+
+  // DSDT: minimal AML defining \_S5_ = {0, 0, 0, 0}
+  static const uint8_t s5_aml[] = {
+      0x08, '_', 'S', '5', '_', 0x12, 0x06, 0x04, 0x00, 0x00, 0x00, 0x00};
+  uint32_t dsdt_len = (uint32_t)(sizeof(AcpiSdtHdr) + sizeof(s5_aml));
+  uint64_t dsdt_gpa = alloc_tbl(dsdt_len);
+  {
+    uint8_t *p = acpi_ptr(dsdt_gpa);
+    fill_hdr((AcpiSdtHdr *)p, "DSDT", dsdt_len, 2);
+    memcpy(p + sizeof(AcpiSdtHdr), s5_aml, sizeof(s5_aml));
+    ((AcpiSdtHdr *)p)->checksum = table_checksum(p, dsdt_len);
+  }
+
+  // FADT (ACPI 5.0, 276 bytes, HW_REDUCED_ACPI + RESET_REG_SUP)
+  constexpr uint32_t FADT_LEN = 276;
+  uint64_t fadt_gpa = alloc_tbl(FADT_LEN);
+  {
+    uint8_t *p = acpi_ptr(fadt_gpa);
+    memset(p, 0, FADT_LEN);
+    fill_hdr((AcpiSdtHdr *)p, "FACP", FADT_LEN, 5);
+    uint32_t dsdt32 = (uint32_t)dsdt_gpa;
+    memcpy(p + 40, &dsdt32, sizeof(dsdt32));
+    uint32_t flags = (1U << 20) | (1U << 10); // HW_REDUCED_ACPI | RESET_REG_SUP
+    memcpy(p + 112, &flags, sizeof(flags));
+    AcpiGas reset_reg = {1 /* System I/O */, 8, 0, 1, RESET_PORT_CF9};
+    memcpy(p + 116, &reset_reg, sizeof(reset_reg));
+    p[128] = 0x06; // reset_value
+    uint64_t dsdt64 = dsdt_gpa;
+    memcpy(p + 140, &dsdt64, sizeof(dsdt64));
+    ((AcpiSdtHdr *)p)->checksum = table_checksum(p, FADT_LEN);
+  }
+
+  // MADT (LAPICs + IOAPIC + ISO IRQ0->GSI2 + LAPIC NMI)
+  uint32_t madt_len = (uint32_t)(sizeof(AcpiMadtHdr) +
+                                 (size_t)num_vcpus_ * sizeof(AcpiMadtLapic) +
+                                 sizeof(AcpiMadtIoApic) + sizeof(AcpiMadtIso) +
+                                 sizeof(AcpiMadtNmi));
+  uint64_t madt_gpa = alloc_tbl(madt_len);
+  {
+    uint8_t *p = acpi_ptr(madt_gpa);
+    memset(p, 0, madt_len);
+    auto *m = (AcpiMadtHdr *)p;
+    fill_hdr(&m->hdr, "APIC", madt_len, 3);
+    m->lapic_addr = 0xFEE00000U;
+    m->flags = 1; // PCAT_COMPAT
+    uint8_t *c = p + sizeof(AcpiMadtHdr);
+
+    for (int i = 0; i < num_vcpus_; i++) {
+      auto *la = (AcpiMadtLapic *)c;
+      la->type = 0;
+      la->length = sizeof(*la);
+      la->processor_id = (uint8_t)i;
+      la->apic_id = (uint8_t)i;
+      la->flags = 1; // enabled
+      c += sizeof(*la);
+    }
+
+    auto *ioa = (AcpiMadtIoApic *)c;
+    ioa->type = 1;
+    ioa->length = sizeof(*ioa);
+    ioa->ioapic_id = (uint8_t)(num_vcpus_ < 254 ? num_vcpus_ : 254);
+    ioa->ioapic_addr = 0xFEC00000U;
+    ioa->gsi_base = 0;
+    c += sizeof(*ioa);
+
+    auto *iso = (AcpiMadtIso *)c;
+    iso->type = 2;
+    iso->length = sizeof(*iso);
+    iso->bus = 0;
+    iso->source = 0;
+    iso->gsi = 2;
+    iso->flags = 0;
+    c += sizeof(*iso);
+
+    auto *nmi = (AcpiMadtNmi *)c;
+    nmi->type = 4;
+    nmi->length = sizeof(*nmi);
+    nmi->acpi_processor_uid = 0xFF;
+    nmi->flags = 0;
+    nmi->lint = 1;
+
+    m->hdr.checksum = table_checksum(p, madt_len);
+  }
+
+  // RSDT (32-bit entries: FADT, MADT)
+  uint32_t rsdt_len = (uint32_t)(sizeof(AcpiSdtHdr) + 2 * sizeof(uint32_t));
+  uint64_t rsdt_gpa = alloc_tbl(rsdt_len);
+  {
+    uint8_t *p = acpi_ptr(rsdt_gpa);
+    fill_hdr((AcpiSdtHdr *)p, "RSDT", rsdt_len, 1);
+    uint32_t ents[2] = {(uint32_t)fadt_gpa, (uint32_t)madt_gpa};
+    memcpy(p + sizeof(AcpiSdtHdr), ents, sizeof(ents));
+    ((AcpiSdtHdr *)p)->checksum = table_checksum(p, rsdt_len);
+  }
+
+  // XSDT (64-bit entries: FADT, MADT)
+  uint32_t xsdt_len = (uint32_t)(sizeof(AcpiSdtHdr) + 2 * sizeof(uint64_t));
+  uint64_t xsdt_gpa = alloc_tbl(xsdt_len);
+  {
+    uint8_t *p = acpi_ptr(xsdt_gpa);
+    fill_hdr((AcpiSdtHdr *)p, "XSDT", xsdt_len, 1);
+    uint64_t ents[2] = {fadt_gpa, madt_gpa};
+    memcpy(p + sizeof(AcpiSdtHdr), ents, sizeof(ents));
+    ((AcpiSdtHdr *)p)->checksum = table_checksum(p, xsdt_len);
+  }
+
+  // RSDP
+  auto *rsdp = (AcpiRsdp *)acpi_ptr(rsdp_gpa);
+  memset(rsdp, 0, sizeof(*rsdp));
+  memcpy(rsdp->sig, "RSD PTR ", 8);
+  memcpy(rsdp->oem_id, "VMTNR ", 6);
+  rsdp->revision = 2;
+  rsdp->rsdt_addr = (uint32_t)rsdt_gpa;
+  rsdp->length = sizeof(AcpiRsdp);
+  rsdp->xsdt_addr = xsdt_gpa;
+  rsdp->checksum = table_checksum(rsdp, 20);
+  rsdp->ext_checksum = table_checksum(rsdp, sizeof(AcpiRsdp));
+}
+
+bool Vmm::load_vmlinux_elf(const void *buf, size_t len) {
+  if (len < sizeof(Elf64_Ehdr)) {
+    fprintf(stderr, "vmlinux ELF too small\n");
+    return false;
+  }
+  Elf64_Ehdr ehdr;
+  memcpy(&ehdr, buf, sizeof(ehdr));
+  if (memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0 ||
+      ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
+      ehdr.e_machine != EM_X86_64) {
+    fprintf(stderr, "unsupported ELF kernel (expected ELF64 x86_64)\n");
+    return false;
+  }
+  if (ehdr.e_phnum == 0 || ehdr.e_phnum > 64 ||
+      ehdr.e_phentsize != sizeof(Elf64_Phdr) ||
+      ehdr.e_phoff > len ||
+      (size_t)ehdr.e_phnum * sizeof(Elf64_Phdr) > len - ehdr.e_phoff) {
+    fprintf(stderr, "invalid vmlinux ELF program headers\n");
+    return false;
+  }
+
+  for (uint16_t i = 0; i < ehdr.e_phnum; i++) {
+    Elf64_Phdr ph;
+    memcpy(&ph, (const uint8_t *)buf + ehdr.e_phoff + i * sizeof(Elf64_Phdr),
+           sizeof(ph));
+    if (ph.p_type != PT_LOAD || ph.p_memsz == 0)
+      continue;
+    if (ph.p_filesz > ph.p_memsz || ph.p_offset > len ||
+        ph.p_filesz > len - ph.p_offset) {
+      fprintf(stderr, "invalid vmlinux PT_LOAD segment %u\n", i);
+      return false;
+    }
+    uint64_t dst_gpa = ph.p_paddr;
+    if (dst_gpa == 0 && ph.p_vaddr >= 0xffffffff80000000ULL)
+      dst_gpa = ph.p_vaddr - 0xffffffff80000000ULL;
+    uint8_t *dst = gpa_to_hva(dst_gpa, ph.p_memsz);
+    if (!dst) {
+      fprintf(stderr, "vmlinux segment %u (gpa=0x%llx sz=0x%llx) exceeds guest RAM\n",
+              i, (unsigned long long)dst_gpa, (unsigned long long)ph.p_memsz);
+      return false;
+    }
+    if (ph.p_filesz > 0)
+      memcpy(dst, (const uint8_t *)buf + ph.p_offset, ph.p_filesz);
+    if (ph.p_memsz > ph.p_filesz)
+      memset(dst + ph.p_filesz, 0, ph.p_memsz - ph.p_filesz);
+  }
+
+  uint64_t entry = ehdr.e_entry;
+  if (entry >= 0xffffffff80000000ULL)
+    entry -= 0xffffffff80000000ULL;
+  if (!gpa_to_hva(entry, 16)) {
+    fprintf(stderr, "invalid vmlinux entry point 0x%llx\n",
+            (unsigned long long)entry);
+    return false;
+  }
+
+  // Write kernel command line
+  uint8_t *cmd_dst = gpa_to_hva(BOOT_CMDLINE_OFFSET, 4096);
+  if (!cmd_dst)
+    return false;
+  memset(cmd_dst, 0, 4096);
+  strncpy((char *)cmd_dst, cmdline_, 4095);
+
+  // Build Linux x86_64 zero page (struct boot_params) at ZERO_PAGE_GPA (0x7000)
+  uint8_t *zp_mem = gpa_to_hva(ZERO_PAGE_GPA, 4096);
+  if (!zp_mem)
+    return false;
+  memset(zp_mem, 0, 4096);
+  auto *bp = (struct boot_params *)zp_mem;
+  bp->hdr.header = 0x53726448; // "HdrS"
+  bp->hdr.version = 0x020f;
+  bp->hdr.type_of_loader = 0xff;
+  bp->hdr.boot_flag = 0xaa55;
+  bp->hdr.loadflags = LOADED_HIGH | CAN_USE_HEAP;
+  bp->hdr.cmd_line_ptr = BOOT_CMDLINE_OFFSET;
+  bp->hdr.cmdline_size = 4095;
+  bp->hdr.kernel_alignment = 0x200000;
+
+  unsigned ne = 0;
+  bp->e820_table[ne++] = {REAL_MODE_IVT_BEGIN, EBDA_START - REAL_MODE_IVT_BEGIN, E820_RAM};
+  bp->e820_table[ne++] = {EBDA_START, VGA_RAM_BEGIN - EBDA_START, E820_RESERVED};
+  bp->e820_table[ne++] = {ACPI_TABLES_BEGIN, ACPI_TABLES_SIZE + MB_BIOS_SIZE, E820_RESERVED};
+  bp->e820_table[ne++] = {BZ_KERNEL_START, low_ram_bytes_ - BZ_KERNEL_START, E820_RAM};
+  if (high_ram_bytes_ > 0) {
+    bp->e820_table[ne++] = {HIGH_RAM_BASE, high_ram_bytes_, E820_RAM};
+  }
+  bp->e820_entries = (uint8_t)ne;
+
+  // Build 64-bit GDT at GDT_GPA (0x0500):
+  // [0]=null, [1]=null, [2]=0x10 64-bit code, [3]=0x18 64-bit data
+  uint64_t *gdt = (uint64_t *)gpa_to_hva(GDT_GPA, 32);
+  if (!gdt)
+    return false;
+  gdt[0] = 0;
+  gdt[1] = 0;
+  gdt[2] = 0x00af9b000000ffffULL; // CS64 (selector 0x10)
+  gdt[3] = 0x00cf93000000ffffULL; // DS   (selector 0x18)
+
+  // Build 4 GiB identity-mapped 4-level page tables (2 MiB pages) at PML4_GPA (0x9000..0xEFFF)
+  uint8_t *pt_base = gpa_to_hva(PML4_GPA, 6 * 4096);
+  if (!pt_base)
+    return false;
+  memset(pt_base, 0, 6 * 4096);
+  uint64_t *pml4 = (uint64_t *)(pt_base + 0 * 4096);
+  uint64_t *pdpt = (uint64_t *)(pt_base + 1 * 4096);
+  pml4[0] = (PML4_GPA + 4096ULL) | 0x3ULL; // Present | RW
+  for (int g = 0; g < 4; g++) {
+    uint64_t pd_gpa = PML4_GPA + (uint64_t)(2 + g) * 4096ULL;
+    pdpt[g] = pd_gpa | 0x3ULL;
+    uint64_t *pd = (uint64_t *)(pt_base + (size_t)(2 + g) * 4096);
+    for (int e = 0; e < 512; e++) {
+      uint64_t phys = ((uint64_t)g << 30) | ((uint64_t)e << 21);
+      pd[e] = phys | 0x83ULL; // Present | RW | PS (2 MiB)
+    }
+  }
+
+  is_elf_kernel_ = true;
+  elf_entry_gpa_ = entry;
+  printf("[VMM] loaded ELF64 vmlinux (entry=0x%llx)\n",
+         (unsigned long long)elf_entry_gpa_);
+  return true;
+}
+
 bool Vmm::load_bzimage(const char *path) {
   void *buf = nullptr;
   size_t len = 0;
   if (read_file(path, &buf, &len) < 0) {
     perror("read kernel");
+    return false;
+  }
+
+  // Auto-detect uncompressed ELF64 vmlinux vs compressed bzImage
+  if (len >= SELFMAG && memcmp(buf, ELFMAG, SELFMAG) == 0) {
+    bool ok = load_vmlinux_elf(buf, len);
+    free(buf);
+    return ok;
+  }
+
+  if (len < sizeof(struct boot_params)) {
+    fprintf(stderr, "bzImage too small\n");
+    free(buf);
     return false;
   }
 
@@ -286,9 +1387,22 @@ bool Vmm::load_bzimage(const char *path) {
 
   uint16_t ss =
       bp.hdr.setup_sects ? bp.hdr.setup_sects : BZ_DEFAULT_SETUP_SECTS;
-  size_t setup_sz = (ss + 1) * 512;
-  memcpy(gpa_ptr(BOOT_LOADER_SELECTOR * 16ULL), buf, setup_sz);
-  memcpy(gpa_ptr(BZ_KERNEL_START), (uint8_t *)buf + setup_sz, len - setup_sz);
+  size_t setup_sz = ((size_t)ss + 1) * 512ULL;
+  if (setup_sz >= len || setup_sz > 0x10000ULL) {
+    fprintf(stderr, "invalid bzImage setup size\n");
+    free(buf);
+    return false;
+  }
+  size_t kernel_sz = len - setup_sz;
+  uint8_t *setup_dst = gpa_to_hva(BOOT_LOADER_SELECTOR * 16ULL, setup_sz);
+  uint8_t *kern_dst = gpa_to_hva(BZ_KERNEL_START, kernel_sz);
+  if (!setup_dst || !kern_dst) {
+    fprintf(stderr, "bzImage exceeds guest low RAM\n");
+    free(buf);
+    return false;
+  }
+  memcpy(setup_dst, buf, setup_sz);
+  memcpy(kern_dst, (uint8_t *)buf + setup_sz, kernel_sz);
   free(buf);
 
   // Patch boot params in guest memory
@@ -309,6 +1423,8 @@ bool Vmm::load_bzimage(const char *path) {
 }
 
 bool Vmm::load_initrd(const char *path) {
+  if (!path || !path[0] || strcmp(path, "none") == 0)
+    return true;
   void *buf = nullptr;
   size_t len = 0;
   if (read_file(path, &buf, &len) < 0) {
@@ -316,85 +1432,354 @@ bool Vmm::load_initrd(const char *path) {
     return false;
   }
 
-  uint64_t addr = (ram_bytes_ - len) & ~0xfffffULL;
+  uint64_t top = std::min<uint64_t>(low_ram_bytes_, 0x37000000ULL);
+  if (len + 0x100000ULL > top) {
+    fprintf(stderr, "initrd too large for low RAM\n");
+    free(buf);
+    return false;
+  }
+  uint64_t addr = (top - len) & ~0xfffffULL;
   memcpy(gpa_ptr(addr), buf, len);
   free(buf);
 
-  auto *kb = (struct boot_params *)gpa_ptr(BOOT_LOADER_SELECTOR * 16ULL);
-  kb->hdr.ramdisk_image = addr;
-  kb->hdr.ramdisk_size = len;
+  uint64_t bp_gpa = is_elf_kernel_ ? ZERO_PAGE_GPA : (BOOT_LOADER_SELECTOR * 16ULL);
+  auto *kb = (struct boot_params *)gpa_ptr(bp_gpa);
+  kb->hdr.ramdisk_image = (uint32_t)addr;
+  kb->hdr.ramdisk_size = (uint32_t)len;
   return true;
 }
 
 bool Vmm::setup_cpu() {
+  int bsp_fd = vcpus_[0].fd;
   struct kvm_sregs sregs;
-  // ioctl: KVM_GET_SREGS
-  // Description: Reads x86 special registers (CS, DS, ES, FS, GS, SS, GDT, IDT, CR0-CR4, EFER).
-  // Arch Support: x86 only.
-  // Important Notes: vCPU ioctl. Used during setup to read default register states before
-  // reconfiguring segment registers and control registers for real-mode execution.
-  ioctl(vcpu_fd_, KVM_GET_SREGS, &sregs);
+  ioctl(bsp_fd, KVM_GET_SREGS, &sregs);
 
-  sregs.cs.base = BOOT_LOADER_SELECTOR * 16ULL;
-  sregs.cs.selector = BOOT_LOADER_SELECTOR;
-  sregs.cs.limit = 0xffff;
-  sregs.cs.type = 0xb;
-  sregs.cs.present = 1;
-  sregs.cs.dpl = sregs.cs.db = sregs.cs.l = sregs.cs.g = 0;
-  sregs.cs.s = 1;
+  if (is_elf_kernel_) {
+    // 64-bit direct long-mode entry (Linux x86_64 startup_64 protocol)
+    sregs.cs = {};
+    sregs.cs.base = 0;
+    sregs.cs.limit = 0xffffffffU;
+    sregs.cs.selector = 0x10;
+    sregs.cs.type = 11; // Execute/Read, accessed
+    sregs.cs.present = 1;
+    sregs.cs.dpl = 0;
+    sregs.cs.db = 0;
+    sregs.cs.s = 1;
+    sregs.cs.l = 1;
+    sregs.cs.g = 1;
 
-  sregs.ds = sregs.es = sregs.fs = sregs.gs = sregs.ss = sregs.cs;
-  sregs.ds.type = sregs.es.type = sregs.fs.type = 0x3;
-  sregs.gs.type = sregs.ss.type = 0x3;
-  sregs.ds.db = sregs.es.db = sregs.fs.db = 1;
-  sregs.gs.db = sregs.ss.db = 1;
-  sregs.ss.base = sregs.ss.selector * 16ULL;
-  sregs.idt.limit = sregs.gdt.limit = 0xffff;
-  sregs.idt.base = sregs.gdt.base = 0;
-  sregs.cr0 = 0x10;
-  sregs.cr3 = sregs.cr4 = sregs.efer = 0;
+    struct kvm_segment data_seg = {};
+    data_seg.base = 0;
+    data_seg.limit = 0xffffffffU;
+    data_seg.selector = 0x18;
+    data_seg.type = 3; // Read/Write, accessed
+    data_seg.present = 1;
+    data_seg.dpl = 0;
+    data_seg.db = 1;
+    data_seg.s = 1;
+    data_seg.l = 0;
+    data_seg.g = 1;
 
-  // ioctl: KVM_SET_SREGS
-  // Description: Sets x86 special registers (segment selectors/bases, descriptor tables, CR0-CR4, EFER).
-  // Arch Support: x86 only.
-  // Important Notes: vCPU ioctl. Configures processor operating mode (here, 16-bit real mode matching
-  // the Linux x86 boot protocol). Inconsistent or illegal CR0/CR4/EFER bits return -EINVAL.
-  if (ioctl(vcpu_fd_, KVM_SET_SREGS, &sregs) < 0) {
+    sregs.ds = sregs.es = sregs.fs = sregs.gs = sregs.ss = data_seg;
+    sregs.gdt.base = GDT_GPA;
+    sregs.gdt.limit = 31;
+    sregs.idt.base = 0;
+    sregs.idt.limit = 0;
+    sregs.cr0 = 0x80050033ULL; // PE | MP | ET | NE | WP | AM | PG
+    sregs.cr3 = PML4_GPA;
+    sregs.cr4 = 0x20ULL;       // PAE
+    sregs.efer = 0x500ULL;     // LME | LMA
+  } else {
+    sregs.cs.base = BOOT_LOADER_SELECTOR * 16ULL;
+    sregs.cs.selector = BOOT_LOADER_SELECTOR;
+    sregs.cs.limit = 0xffff;
+    sregs.cs.type = 0xb;
+    sregs.cs.present = 1;
+    sregs.cs.dpl = sregs.cs.db = sregs.cs.l = sregs.cs.g = 0;
+    sregs.cs.s = 1;
+
+    sregs.ds = sregs.es = sregs.fs = sregs.gs = sregs.ss = sregs.cs;
+    sregs.ds.type = sregs.es.type = sregs.fs.type = 0x3;
+    sregs.gs.type = sregs.ss.type = 0x3;
+    sregs.ds.db = sregs.es.db = sregs.fs.db = 1;
+    sregs.gs.db = sregs.ss.db = 1;
+    sregs.ss.base = sregs.ss.selector * 16ULL;
+    sregs.idt.limit = sregs.gdt.limit = 0xffff;
+    sregs.idt.base = sregs.gdt.base = 0;
+    sregs.cr0 = 0x10;
+    sregs.cr3 = sregs.cr4 = sregs.efer = 0;
+  }
+
+  if (ioctl(bsp_fd, KVM_SET_SREGS, &sregs) < 0) {
     perror("KVM_SET_SREGS");
     return false;
   }
 
   struct kvm_regs regs = {};
-  regs.rip = 0x0200;
-  regs.rsp = BOOT_LOADER_SP;
-  regs.rflags = 0x2;
-  // ioctl: KVM_SET_REGS
-  // Description: Sets x86 general-purpose registers (RAX..RDX, RSI, RDI, RSP, RBP, RIP, RFLAGS).
-  // Arch Support: x86 only.
-  // Important Notes: vCPU ioctl. Initializes entry instruction pointer (RIP=0x0200) and stack pointer
-  // (RSP=0x8000) for starting Linux kernel real-mode setup code.
-  if (ioctl(vcpu_fd_, KVM_SET_REGS, &regs) < 0) {
+  if (is_elf_kernel_) {
+    regs.rip = elf_entry_gpa_;
+    regs.rsi = ZERO_PAGE_GPA;
+    regs.rsp = 0x8ff0;
+    regs.rflags = 0x2;
+  } else {
+    regs.rip = 0x0200;
+    regs.rsp = BOOT_LOADER_SP;
+    regs.rflags = 0x2;
+  }
+  if (ioctl(bsp_fd, KVM_SET_REGS, &regs) < 0) {
     perror("KVM_SET_REGS");
     return false;
   }
 
-  // ioctl: KVM_SET_CPUID2
-  // Description: Configures the CPUID instruction response model visible to the vCPU.
-  // Arch Support: x86 only.
-  // Important Notes: vCPU ioctl. Must be invoked before KVM_RUN. Defines features, vendor ID,
-  // hypervisor signatures, and cache topologies reported to the guest kernel.
-  if (ioctl(vcpu_fd_, KVM_SET_CPUID2, cpuid_) < 0) {
-    perror("KVM_SET_CPUID2");
-    return false;
+  for (int i = 0; i < num_vcpus_; i++) {
+    if (ioctl(vcpus_[i].fd, KVM_SET_CPUID2, vcpus_[i].cpuid) < 0) {
+      perror("KVM_SET_CPUID2");
+      return false;
+    }
+    if (i > 0) {
+      struct kvm_mp_state mp = {};
+      mp.mp_state = KVM_MP_STATE_UNINITIALIZED;
+      if (ioctl(vcpus_[i].fd, KVM_SET_MP_STATE, &mp) < 0) {
+        perror("KVM_SET_MP_STATE (AP)");
+        return false;
+      }
+    }
   }
   return true;
 }
+#elif defined(__aarch64__)
+bool Vmm::setup_bios() {
+  // No BIOS on ARM64; Device Tree (FDT) is generated in setup_cpu().
+  return true;
+}
+
+bool Vmm::load_bzimage(const char *path) {
+  void *buf = nullptr;
+  size_t len = 0;
+  if (read_file(path, &buf, &len) < 0) {
+    perror("read kernel");
+    return false;
+  }
+  if (len < 64) {
+    fprintf(stderr, "arm64 kernel image too small\n");
+    free(buf);
+    return false;
+  }
+
+  struct Arm64ImageHdr {
+    uint32_t code0;
+    uint32_t code1;
+    uint64_t text_offset;
+    uint64_t image_size;
+    uint64_t flags;
+    uint64_t res2;
+    uint64_t res3;
+    uint64_t res4;
+    uint32_t magic;
+    uint32_t res5;
+  };
+  auto *hdr = (const Arm64ImageHdr *)buf;
+  uint64_t text_offset = 0x80000ULL;
+  if (hdr->magic == 0x644d5241U) { // "ARM\x64"
+    if (hdr->text_offset != 0 || hdr->image_size != 0)
+      text_offset = hdr->text_offset;
+  }
+
+  if (text_offset + len > ram_bytes_) {
+    fprintf(stderr, "arm64 kernel exceeds guest RAM\n");
+    free(buf);
+    return false;
+  }
+
+  kernel_entry_gpa_ = RAM_BASE_GPA + text_offset;
+  memcpy(gpa_ptr(kernel_entry_gpa_), buf, len);
+  free(buf);
+  return true;
+}
+
+bool Vmm::load_initrd(const char *path) {
+  if (!path || !path[0] || strcmp(path, "none") == 0)
+    return true;
+  void *buf = nullptr;
+  size_t len = 0;
+  if (read_file(path, &buf, &len) < 0) {
+    perror("read initrd");
+    return false;
+  }
+
+  uint64_t top = RAM_BASE_GPA + ram_bytes_ - ARM64_FDT_MAX_SIZE;
+  uint64_t addr = (top - len) & ~0xfffffULL;
+  memcpy(gpa_ptr(addr), buf, len);
+  free(buf);
+
+  initrd_start_gpa_ = addr;
+  initrd_end_gpa_ = addr + len;
+  return true;
+}
+
+bool Vmm::setup_fdt() {
+  fdt_gpa_ = (RAM_BASE_GPA + ram_bytes_ - ARM64_FDT_MAX_SIZE) & ~0xfffULL;
+  void *fdt = gpa_ptr(fdt_gpa_);
+
+  if (fdt_create(fdt, ARM64_FDT_MAX_SIZE) < 0)
+    return false;
+  if (fdt_finish_reservemap(fdt) < 0)
+    return false;
+
+  // Root node
+  fdt_begin_node(fdt, "");
+  fdt_property_string(fdt, "compatible", "linux,dummy-virt");
+  fdt_property_u32(fdt, "#address-cells", 2);
+  fdt_property_u32(fdt, "#size-cells", 2);
+  fdt_property_u32(fdt, "interrupt-parent", 1);
+
+  // /chosen
+  fdt_begin_node(fdt, "chosen");
+  fdt_property_string(fdt, "bootargs", cmdline_);
+  fdt_property_string(fdt, "stdout-path", "/uart@9000000");
+  if (initrd_end_gpa_ > initrd_start_gpa_) {
+    fdt_property_u64(fdt, "linux,initrd-start", initrd_start_gpa_);
+    fdt_property_u64(fdt, "linux,initrd-end", initrd_end_gpa_);
+  }
+  fdt_end_node(fdt);
+
+  // /memory
+  fdt_begin_node(fdt, "memory@40000000");
+  fdt_property_string(fdt, "device_type", "memory");
+  uint64_t mem_reg[2] = {cpu_to_fdt64(RAM_BASE_GPA), cpu_to_fdt64(ram_bytes_)};
+  fdt_property(fdt, "reg", mem_reg, sizeof(mem_reg));
+  fdt_end_node(fdt);
+
+  // /cpus
+  fdt_begin_node(fdt, "cpus");
+  fdt_property_u32(fdt, "#address-cells", 1);
+  fdt_property_u32(fdt, "#size-cells", 0);
+  for (int i = 0; i < num_vcpus_; i++) {
+    char cname[32];
+    snprintf(cname, sizeof(cname), "cpu@%d", i);
+    fdt_begin_node(fdt, cname);
+    fdt_property_string(fdt, "device_type", "cpu");
+    fdt_property_string(fdt, "compatible", "arm,arm-v8");
+    fdt_property_string(fdt, "enable-method", "psci");
+    fdt_property_u32(fdt, "reg", (uint32_t)i);
+    fdt_end_node(fdt);
+  }
+  fdt_end_node(fdt);
+
+  // /psci
+  fdt_begin_node(fdt, "psci");
+  fdt_property_string(fdt, "compatible", "arm,psci-0.2");
+  fdt_property_string(fdt, "method", "hvc");
+  fdt_end_node(fdt);
+
+  // /intc (GICv3 or GICv2)
+  fdt_begin_node(fdt, "intc@8000000");
+  if (vgic_type_ == KVM_DEV_TYPE_ARM_VGIC_V3) {
+    fdt_property_string(fdt, "compatible", "arm,gic-v3");
+    uint64_t gic_reg[4] = {
+        cpu_to_fdt64(ARM64_GIC_DIST_GPA), cpu_to_fdt64(ARM64_GIC_DIST_SIZE),
+        cpu_to_fdt64(ARM64_GIC_REDIST_GPA),
+        cpu_to_fdt64(ARM64_GIC_REDIST_SIZE * (uint64_t)num_vcpus_)};
+    fdt_property(fdt, "reg", gic_reg, sizeof(gic_reg));
+  } else {
+    fdt_property_string(fdt, "compatible", "arm,cortex-a15-gic");
+    uint64_t gic_reg[4] = {
+        cpu_to_fdt64(ARM64_GIC_DIST_GPA), cpu_to_fdt64(ARM64_GIC_DIST_SIZE),
+        cpu_to_fdt64(ARM64_GIC_CPU_GPA), cpu_to_fdt64(ARM64_GIC_CPU_SIZE)};
+    fdt_property(fdt, "reg", gic_reg, sizeof(gic_reg));
+  }
+  fdt_property(fdt, "interrupt-controller", nullptr, 0);
+  fdt_property_u32(fdt, "#interrupt-cells", 3);
+  fdt_property_u32(fdt, "phandle", 1);
+  fdt_end_node(fdt);
+
+  // /timer (ARMv8 architected timer: PPIs 13, 14, 11, 10)
+  fdt_begin_node(fdt, "timer");
+  fdt_property_string(fdt, "compatible", "arm,armv8-timer");
+  fdt_property(fdt, "always-on", nullptr, 0);
+  uint32_t timer_irqs[12] = {
+      cpu_to_fdt32(1), cpu_to_fdt32(13), cpu_to_fdt32(0x108),
+      cpu_to_fdt32(1), cpu_to_fdt32(14), cpu_to_fdt32(0x108),
+      cpu_to_fdt32(1), cpu_to_fdt32(11), cpu_to_fdt32(0x108),
+      cpu_to_fdt32(1), cpu_to_fdt32(10), cpu_to_fdt32(0x108)};
+  fdt_property(fdt, "interrupts", timer_irqs, sizeof(timer_irqs));
+  fdt_end_node(fdt);
+
+  // /apb-pclk (dummy clock for UART)
+  fdt_begin_node(fdt, "apb-pclk");
+  fdt_property_string(fdt, "compatible", "fixed-clock");
+  fdt_property_u32(fdt, "#clock-cells", 0);
+  fdt_property_u32(fdt, "clock-frequency", 1843200);
+  fdt_property_u32(fdt, "phandle", 2);
+  fdt_end_node(fdt);
+
+  // /uart@9000000 (16550A MMIO UART)
+  fdt_begin_node(fdt, "uart@9000000");
+  fdt_property_string(fdt, "compatible", "ns16550a");
+  uint64_t uart_reg[2] = {cpu_to_fdt64(ARM64_UART_MMIO_GPA),
+                          cpu_to_fdt64(ARM64_UART_MMIO_SIZE)};
+  fdt_property(fdt, "reg", uart_reg, sizeof(uart_reg));
+  fdt_property_u32(fdt, "clock-frequency", 1843200);
+  fdt_property_u32(fdt, "reg-shift", 0);
+  fdt_property_u32(fdt, "reg-io-width", 1);
+  uint32_t uart_irq[3] = {cpu_to_fdt32(0), cpu_to_fdt32(ARM64_UART_IRQ),
+                          cpu_to_fdt32(1)};
+  fdt_property(fdt, "interrupts", uart_irq, sizeof(uart_irq));
+  fdt_end_node(fdt);
+
+  fdt_end_node(fdt); // end root
+
+  if (fdt_finish(fdt) < 0)
+    return false;
+  if (fdt_open_into(fdt, fdt, ARM64_FDT_MAX_SIZE) < 0)
+    return false;
+  if (fdt_pack(fdt) < 0)
+    return false;
+
+  return true;
+}
+
+bool Vmm::setup_cpu() {
+  if (!setup_fdt()) {
+    fprintf(stderr, "setup_fdt failed\n");
+    return false;
+  }
+
+  auto set_core_reg = [&](uint64_t offset_u64, uint64_t val) -> bool {
+    struct kvm_one_reg reg = {};
+    reg.id = KVM_REG_ARM64 | KVM_REG_SIZE_U64 | KVM_REG_ARM_CORE | offset_u64;
+    reg.addr = (uint64_t)&val;
+    if (ioctl(vcpus_[0].fd, KVM_SET_ONE_REG, &reg) < 0) {
+      perror("KVM_SET_ONE_REG");
+      return false;
+    }
+    return true;
+  };
+
+  uint64_t pstate = PSR_MODE_EL1h | PSR_F_BIT | PSR_I_BIT | PSR_A_BIT | PSR_D_BIT;
+  if (!set_core_reg(KVM_REG_ARM_CORE_REG(regs.pstate), pstate))
+    return false;
+  if (!set_core_reg(KVM_REG_ARM_CORE_REG(regs.regs[0]), fdt_gpa_))
+    return false;
+  if (!set_core_reg(KVM_REG_ARM_CORE_REG(regs.regs[1]), 0))
+    return false;
+  if (!set_core_reg(KVM_REG_ARM_CORE_REG(regs.regs[2]), 0))
+    return false;
+  if (!set_core_reg(KVM_REG_ARM_CORE_REG(regs.regs[3]), 0))
+    return false;
+  if (!set_core_reg(KVM_REG_ARM_CORE_REG(regs.pc), kernel_entry_gpa_))
+    return false;
+
+  return true;
+}
+#endif
 
 // ---------------------------------------------------------------------------
 // Serial (16550 UART)
 // ---------------------------------------------------------------------------
 
 void Vmm::serial_in(uint16_t port, uint8_t *data) {
+  std::lock_guard<std::mutex> lk(serial_mtx_);
   bool dlab = uart_lcr_ & 0x80;
   switch (port) {
   case 0x3f8:
@@ -428,6 +1813,7 @@ void Vmm::serial_in(uint16_t port, uint8_t *data) {
 }
 
 void Vmm::serial_out(uint16_t port, uint8_t data) {
+  std::lock_guard<std::mutex> lk(serial_mtx_);
   bool dlab = uart_lcr_ & 0x80;
   switch (port) {
   case 0x3f8:
@@ -473,24 +1859,22 @@ void Vmm::serial_out(uint16_t port, uint8_t data) {
       serial_line_buf_ += (char)data;
     }
     {
-      struct kvm_irq_level irq = {};
-      irq.irq = 4;
-      // ioctl: KVM_IRQ_LINE
-      // Description: Asserts or de-asserts a line on the in-kernel interrupt controller.
-      // Arch Support: x86 (PIC/IOAPIC pins), ARM/ARM64 (vGIC).
-      // Important Notes: VM ioctl. Pulsing level=1 then level=0 injects an edge-triggered
-      // interrupt (here, IRQ 4 signals COM1 UART 16550 transmit buffer empty).
-      irq.level = 1;
-      ioctl(vm_fd_, KVM_IRQ_LINE, &irq);
-      irq.level = 0;
-      ioctl(vm_fd_, KVM_IRQ_LINE, &irq);
+      // Pulse IRQ 4 (COM1 UART 16550 transmit buffer empty)
+      set_irq_line(4, 1);
+      set_irq_line(4, 0);
     }
     break;
   case 0x3f9:
-    if (dlab)
+    if (dlab) {
       uart_dlh_ = data;
-    else
+    } else {
+      uint8_t prev = uart_ier_;
       uart_ier_ = data;
+      if ((uart_ier_ & 0x02) && !(prev & 0x02)) {
+        set_irq_line(4, 1);
+        set_irq_line(4, 0);
+      }
+    }
     break;
   case 0x3fa:
     uart_fcr_ = data;
@@ -510,97 +1894,161 @@ void Vmm::serial_out(uint16_t port, uint8_t data) {
 }
 
 // ---------------------------------------------------------------------------
-// Run loop
+// Multi-vCPU run loop
 // ---------------------------------------------------------------------------
 
-int Vmm::run() {
-  int consecutive_hlt_eintr = 0;
-  for (;;) {
-    check_virtio_irqs();
+static void vcpu_sigusr1_handler(int) {
+  // No-op: interrupts KVM_RUN with EINTR
+}
 
-    // ioctl: KVM_RUN
-    // Description: Enters guest execution (hardware virtualization mode) until a VM-exit occurs.
-    // Arch Support: All KVM architectures (x86, arm64, riscv, s390, etc.).
-    // Important Notes: vCPU ioctl. Synchronously executes guest code on the host thread until
-    // an exit event (PIO, MMIO, HLT, shutdown, error) populates 'kvm_run->exit_reason'.
-    // Returns -1 with errno=EINTR when interrupted by host signals.
-    if (ioctl(vcpu_fd_, KVM_RUN, 0) < 0) {
+struct VcpuThreadArg {
+  Vmm *vmm;
+  int vcpu_id;
+};
+
+void *Vmm::vcpu_thread_func(void *arg) {
+  auto *a = (VcpuThreadArg *)arg;
+  Vmm *vmm = a->vmm;
+  int id = a->vcpu_id;
+  delete a;
+  vmm->vcpu_loop(id);
+  return nullptr;
+}
+
+void Vmm::request_stop(int exit_code) {
+  bool expected = false;
+  if (vm_stop_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+    vm_exit_code_.store(exit_code, std::memory_order_release);
+    pthread_t self = pthread_self();
+    for (int i = 0; i < num_vcpus_; i++) {
+      if (vcpus_[i].thread_started && !pthread_equal(vcpus_[i].thread, self)) {
+        pthread_kill(vcpus_[i].thread, SIGUSR1);
+      }
+    }
+  }
+}
+
+int Vmm::vcpu_loop(int vcpu_id) {
+  int fd = vcpus_[vcpu_id].fd;
+  struct kvm_run *run = vcpus_[vcpu_id].run;
+  int consecutive_hlt_eintr = 0;
+
+  while (!vm_stop_.load(std::memory_order_acquire)) {
+    if (vcpu_id == 0)
+      check_virtio_irqs();
+
+    if (ioctl(fd, KVM_RUN, 0) < 0) {
+      if (errno == EAGAIN)
+        continue;
       if (errno == EINTR) {
-        struct kvm_regs regs;
-        // ioctl: KVM_GET_REGS
-        // Description: Retrieves current general-purpose registers to inspect flags on signal interruption.
-        // Arch Support: x86 only.
-        // Important Notes: vCPU ioctl. Checks if the RFLAGS interrupt flag (IF = 0x200) is set.
-        ioctl(vcpu_fd_, KVM_GET_REGS, &regs);
-        if (!(regs.rflags & 0x200)) {
-          struct kvm_mp_state mp = {};
-          // ioctl: KVM_GET_MP_STATE
-          // Description: Queries multi-processor execution state (runnable, halted, stopped, etc.).
-          // Arch Support: x86, arm64, s390.
-          // Important Notes: vCPU ioctl. Determines whether the interrupted vCPU was halted (KVM_MP_STATE_HALTED).
-          if (ioctl(vcpu_fd_, KVM_GET_MP_STATE, &mp) == 0 &&
-              mp.mp_state == KVM_MP_STATE_HALTED) {
-            if (++consecutive_hlt_eintr >= 2)
-              return 0;
+        if (vm_stop_.load(std::memory_order_acquire))
+          break;
+#if defined(__x86_64__)
+        if (vcpu_id == 0) {
+          struct kvm_regs regs;
+          ioctl(fd, KVM_GET_REGS, &regs);
+          if (!(regs.rflags & 0x200)) {
+            struct kvm_mp_state mp = {};
+            if (ioctl(fd, KVM_GET_MP_STATE, &mp) == 0 &&
+                mp.mp_state == KVM_MP_STATE_HALTED) {
+              if (++consecutive_hlt_eintr >= 2) {
+                request_stop(0);
+                break;
+              }
+            } else {
+              consecutive_hlt_eintr = 0;
+            }
           } else {
             consecutive_hlt_eintr = 0;
           }
-        } else {
-          consecutive_hlt_eintr = 0;
         }
+#endif
         continue;
       }
       perror("KVM_RUN");
+      request_stop(-1);
       return -1;
     }
     consecutive_hlt_eintr = 0;
 
-    switch (kvm_run_->exit_reason) {
+    switch (run->exit_reason) {
 
     case KVM_EXIT_IO: {
-      auto *p = (uint8_t *)kvm_run_ + kvm_run_->io.data_offset;
-      uint16_t port = kvm_run_->io.port;
+      auto *p = (uint8_t *)run + run->io.data_offset;
+      uint16_t port = run->io.port;
 
-      if (kvm_run_->io.direction == KVM_EXIT_IO_OUT) {
-        if (port >= 0x3f8 && port <= 0x3ff && kvm_run_->io.size == 1) {
-          for (uint32_t i = 0; i < kvm_run_->io.count; i++)
+      if (run->io.direction == KVM_EXIT_IO_OUT) {
+        if (port >= 0x3f8 && port <= 0x3ff && run->io.size == 1) {
+          for (uint32_t i = 0; i < run->io.count; i++)
             serial_out(port, p[i]);
+        } else if (port == SHUTDOWN_PORT && run->io.size >= 1 && p[0] == 0xfe) {
+          request_stop(0);
+          return 0;
+        } else if (port == RESET_PORT_CF9 && run->io.size >= 1 &&
+                   (p[0] & 0x06) == 0x06) {
+          request_stop(0);
+          return 0;
+        } else if (port == ACPI_PM1A_PORT && run->io.size >= 2) {
+          uint16_t val = 0;
+          memcpy(&val, p, 2);
+          if (val & 0x2000) {
+            request_stop(0);
+            return 0;
+          }
         }
       } else {
         if (port >= 0x3f8 && port <= 0x3ff)
           serial_in(port, p);
         else
-          memset(p, 0, kvm_run_->io.size * kvm_run_->io.count);
+          memset(p, 0, run->io.size * run->io.count);
       }
       break;
     }
 
     case KVM_EXIT_MMIO: {
-      uint64_t addr = kvm_run_->mmio.phys_addr;
-      uint32_t len = kvm_run_->mmio.len;
+      uint64_t addr = run->mmio.phys_addr;
+      uint32_t len = run->mmio.len;
 
       // Snapshot signal device
-      if (kvm_run_->mmio.is_write && addr == MMIO_SIGNAL_GPA) {
+      if (run->mmio.is_write && addr == MMIO_SIGNAL_GPA) {
         uint32_t val = 0;
-        memcpy(&val, kvm_run_->mmio.data, len < 4 ? len : 4);
+        memcpy(&val, run->mmio.data, len < 4 ? len : 4);
         if (val == MMIO_SIGNAL_MAGIC) {
           if (ignore_next_signal_) {
             ignore_next_signal_ = false;
           } else {
+            request_stop(1);
             return 1;
           }
         }
         break;
       }
 
+#if defined(__aarch64__)
+      // ARM64 16550A MMIO UART region
+      if (addr >= ARM64_UART_MMIO_GPA &&
+          addr < ARM64_UART_MMIO_GPA + ARM64_UART_MMIO_SIZE) {
+        uint16_t port = (uint16_t)(0x3f8 + (addr - ARM64_UART_MMIO_GPA));
+        if (run->mmio.is_write) {
+          if (port >= 0x3f8 && port <= 0x3ff)
+            serial_out(port, run->mmio.data[0]);
+        } else {
+          memset(run->mmio.data, 0, len);
+          if (port >= 0x3f8 && port <= 0x3ff)
+            serial_in(port, run->mmio.data);
+        }
+        break;
+      }
+#endif
+
       // Virtio-fs MMIO region
       if (addr >= VIRTIO_MMIO_GPA &&
           addr < VIRTIO_MMIO_GPA + VIRTIO_MMIO_SIZE) {
         uint64_t off = addr - VIRTIO_MMIO_GPA;
-        if (kvm_run_->mmio.is_write)
-          virtio_mmio_write(off, kvm_run_->mmio.data, len);
+        if (run->mmio.is_write)
+          virtio_mmio_write(off, run->mmio.data, len);
         else
-          virtio_mmio_read(off, kvm_run_->mmio.data, len);
+          virtio_mmio_read(off, run->mmio.data, len);
         break;
       }
 
@@ -608,53 +2056,111 @@ int Vmm::run() {
       if (addr >= VIRTIO_NET_MMIO_GPA &&
           addr < VIRTIO_NET_MMIO_GPA + VIRTIO_NET_MMIO_SIZE) {
         uint64_t off = addr - VIRTIO_NET_MMIO_GPA;
-        if (kvm_run_->mmio.is_write)
-          net_mmio_write(off, kvm_run_->mmio.data, len);
+        if (run->mmio.is_write)
+          net_mmio_write(off, run->mmio.data, len);
         else
-          net_mmio_read(off, kvm_run_->mmio.data, len);
+          net_mmio_read(off, run->mmio.data, len);
+        break;
+      }
+
+      // Virtio-blk MMIO regions
+      if (num_blk_devs_ > 0 && addr >= BLK_MMIO_BASE_GPA &&
+          addr < BLK_MMIO_BASE_GPA + (uint64_t)num_blk_devs_ * BLK_MMIO_SIZE) {
+        int idx = (int)((addr - BLK_MMIO_BASE_GPA) / BLK_MMIO_SIZE);
+        uint64_t off = addr - (BLK_MMIO_BASE_GPA + (uint64_t)idx * BLK_MMIO_SIZE);
+        if (run->mmio.is_write)
+          blk_mmio_write(idx, off, run->mmio.data, len);
+        else
+          blk_mmio_read(idx, off, run->mmio.data, len);
         break;
       }
 
       // Unknown MMIO -- return 0xff for reads
-      if (!kvm_run_->mmio.is_write)
-        memset(kvm_run_->mmio.data, 0xff, len);
+      if (!run->mmio.is_write)
+        memset(run->mmio.data, 0xff, len);
       break;
     }
 
+#if defined(__x86_64__)
     case KVM_EXIT_HLT: {
-      struct kvm_regs hlt_regs;
-      // ioctl: KVM_GET_REGS
-      // Description: Inspects vCPU registers upon HLT instruction VM-exit.
-      // Arch Support: x86 only.
-      // Important Notes: vCPU ioctl. Verifies if interrupts are disabled (IF=0x200 unset);
-      // a halted vCPU with interrupts disabled indicates guest shutdown / poweroff.
-      ioctl(vcpu_fd_, KVM_GET_REGS, &hlt_regs);
-      if (!(hlt_regs.rflags & 0x200))
-        return 0;
+      if (vcpu_id == 0) {
+        struct kvm_regs hlt_regs;
+        ioctl(fd, KVM_GET_REGS, &hlt_regs);
+        if (!(hlt_regs.rflags & 0x200)) {
+          request_stop(0);
+          return 0;
+        }
+      }
       break;
     }
+#endif
     case KVM_EXIT_SHUTDOWN:
+    case KVM_EXIT_SYSTEM_EVENT:
+      request_stop(0);
       return 0;
 
     case KVM_EXIT_FAIL_ENTRY:
-      fprintf(stderr, "FAIL_ENTRY: 0x%llx\n",
+      fprintf(stderr, "vCPU %d FAIL_ENTRY: 0x%llx\n", vcpu_id,
               (unsigned long long)
-                  kvm_run_->fail_entry.hardware_entry_failure_reason);
+                  run->fail_entry.hardware_entry_failure_reason);
+      request_stop(-1);
       return -1;
 
     case KVM_EXIT_INTERNAL_ERROR:
-      fprintf(stderr, "INTERNAL_ERROR: suberror=%u ndata=%u\n",
-              kvm_run_->internal.suberror, kvm_run_->internal.ndata);
-      for (uint32_t di = 0; di < kvm_run_->internal.ndata; di++) {
+      fprintf(stderr, "vCPU %d INTERNAL_ERROR: suberror=%u ndata=%u\n", vcpu_id,
+              run->internal.suberror, run->internal.ndata);
+      for (uint32_t di = 0; di < run->internal.ndata; di++) {
         fprintf(stderr, "  data[%u] = 0x%llx\n", di,
-                (unsigned long long)kvm_run_->internal.data[di]);
+                (unsigned long long)run->internal.data[di]);
       }
+      request_stop(-1);
       return -1;
 
     default:
       break;
     }
   }
+  return vm_exit_code_.load(std::memory_order_acquire);
+}
+
+int Vmm::run() {
+  struct sigaction sa = {};
+  sa.sa_handler = vcpu_sigusr1_handler;
+  sa.sa_flags = 0; // No SA_RESTART so KVM_RUN returns EINTR
+  sigaction(SIGUSR1, &sa, nullptr);
+
+  vm_stop_.store(false, std::memory_order_release);
+  vm_exit_code_.store(0, std::memory_order_release);
+
+  vcpu_thread_ = pthread_self();
+  vcpus_[0].thread = vcpu_thread_;
+  vcpus_[0].thread_started = true;
+
+  for (int i = 1; i < num_vcpus_; i++) {
+    auto *arg = new VcpuThreadArg{this, i};
+    if (pthread_create(&vcpus_[i].thread, nullptr, vcpu_thread_func, arg) == 0) {
+      vcpus_[i].thread_started = true;
+    } else {
+      delete arg;
+      perror("pthread_create vcpu");
+      request_stop(-1);
+      break;
+    }
+  }
+
+  vcpu_loop(0);
+
+  // Ensure all AP threads are woken and joined before returning
+  request_stop(vm_exit_code_.load(std::memory_order_acquire));
+  for (int i = 1; i < num_vcpus_; i++) {
+    if (vcpus_[i].thread_started) {
+      pthread_kill(vcpus_[i].thread, SIGUSR1);
+      pthread_join(vcpus_[i].thread, nullptr);
+      vcpus_[i].thread_started = false;
+    }
+  }
+  vcpus_[0].thread_started = false;
+  return vm_exit_code_.load(std::memory_order_acquire);
 }
 
 // ---------------------------------------------------------------------------
@@ -662,66 +2168,43 @@ int Vmm::run() {
 // ---------------------------------------------------------------------------
 
 bool Vmm::save_snapshot(Snapshot &snap) {
+  int vcpu_fd = vcpus_[0].fd;
   auto &h = snap.hdr;
   memset(&h, 0, sizeof(h));
   h.magic = SNAP_MAGIC;
   h.version = SNAP_VERSION;
   h.ram_mb = ram_mb_;
 
-  // vCPU registers
-  // ioctl: KVM_GET_REGS
-  // Description: Reads all general-purpose registers into the snapshot header.
-  // Arch Support: x86 only.
-  // Important Notes: vCPU ioctl. Captures RIP, RSP, RFLAGS, RAX..R15 for deterministic restore.
-  if (ioctl(vcpu_fd_, KVM_GET_REGS, &h.regs) < 0) {
-    perror("get regs");
-    return false;
-  }
-  // ioctl: KVM_GET_SREGS
-  // Description: Reads special registers (segment registers, GDT, IDT, CR0-CR4, EFER).
-  // Arch Support: x86 only.
-  // Important Notes: vCPU ioctl. Captures CPU execution mode, paging state, and segment bases.
-  if (ioctl(vcpu_fd_, KVM_GET_SREGS, &h.sregs) < 0) {
-    perror("get sregs");
-    return false;
-  }
-  // ioctl: KVM_GET_LAPIC
-  // Description: Reads in-kernel Local APIC state page (APIC registers, timers, vectors).
-  // Arch Support: x86 only.
-  // Important Notes: vCPU ioctl. Requires in-kernel IRQCHIP. Saves full 4KB APIC register page.
-  if (ioctl(vcpu_fd_, KVM_GET_LAPIC, &h.lapic) < 0) {
-    perror("get lapic");
-    return false;
-  }
   // ioctl: KVM_GET_VCPU_EVENTS
-  // Description: Queries pending exception and interrupt event injections (NMI, SMI, SIPI).
-  // Arch Support: x86, arm64.
-  // Important Notes: vCPU ioctl. Preserves any in-flight unserviced exception across snapshot.
-  if (ioctl(vcpu_fd_, KVM_GET_VCPU_EVENTS, &h.events) < 0) {
+  if (ioctl(vcpu_fd, KVM_GET_VCPU_EVENTS, &h.events) < 0) {
     perror("get events");
     return false;
   }
-  // ioctl: KVM_GET_XCRS
-  // Description: Reads extended control registers (XCR0) managing AVX/SSE processor state.
-  // Arch Support: x86 only.
-  // Important Notes: vCPU ioctl. Defines active feature masks needed to interpret saved XSAVE data.
-  if (ioctl(vcpu_fd_, KVM_GET_XCRS, &h.xcrs) < 0) {
-    perror("get xcrs");
-    return false;
-  }
   // ioctl: KVM_GET_MP_STATE
-  // Description: Queries multi-processor execution state (runnable, halted, stopped).
-  // Arch Support: x86, arm64, s390.
-  // Important Notes: vCPU ioctl. Preserves execution state across snapshot.
-  if (ioctl(vcpu_fd_, KVM_GET_MP_STATE, &h.mp_state) < 0) {
+  if (ioctl(vcpu_fd, KVM_GET_MP_STATE, &h.mp_state) < 0) {
     perror("get mp_state");
     return false;
   }
-  // ioctl: KVM_GET_DEBUGREGS
-  // Description: Reads hardware debug registers (DR0-DR7).
-  // Arch Support: x86 only.
-  // Important Notes: vCPU ioctl. Saves active hardware breakpoints and watchpoints.
-  if (ioctl(vcpu_fd_, KVM_GET_DEBUGREGS, &h.debugregs) < 0) {
+
+#if defined(__x86_64__)
+  // vCPU registers
+  if (ioctl(vcpu_fd, KVM_GET_REGS, &h.regs) < 0) {
+    perror("get regs");
+    return false;
+  }
+  if (ioctl(vcpu_fd, KVM_GET_SREGS, &h.sregs) < 0) {
+    perror("get sregs");
+    return false;
+  }
+  if (ioctl(vcpu_fd, KVM_GET_LAPIC, &h.lapic) < 0) {
+    perror("get lapic");
+    return false;
+  }
+  if (ioctl(vcpu_fd, KVM_GET_XCRS, &h.xcrs) < 0) {
+    perror("get xcrs");
+    return false;
+  }
+  if (ioctl(vcpu_fd, KVM_GET_DEBUGREGS, &h.debugregs) < 0) {
     perror("get debugregs");
     return false;
   }
@@ -764,15 +2247,56 @@ bool Vmm::save_snapshot(Snapshot &snap) {
     return false;
   }
 
-  // ioctl: KVM_GET_TSC_KHZ
-  // Description: Reads the guest vCPU Time Stamp Counter (TSC) frequency in KHz.
-  // Arch Support: x86 only.
-  // Important Notes: vCPU ioctl. Recorded into snapshot header to lock frequency on restore.
-  int tsc = ioctl(vcpu_fd_, KVM_GET_TSC_KHZ, 0);
+  int tsc = ioctl(vcpu_fd, KVM_GET_TSC_KHZ, 0);
   h.tsc_khz = (tsc > 0) ? (uint32_t)tsc : 0;
   h.cpuid_nent = cpuid_->nent;
   h.num_msrs = num_msrs_;
   h.xsave_size = XSAVE_SIZE;
+#elif defined(__aarch64__)
+  h.vgic_type = vgic_type_;
+  if (vgic_fd_ >= 0 && vgic_type_ == KVM_DEV_TYPE_ARM_VGIC_V3) {
+    struct kvm_device_attr save_attr = {};
+    save_attr.group = KVM_DEV_ARM_VGIC_GRP_CTRL;
+    save_attr.attr = KVM_DEV_ARM_VGIC_SAVE_PENDING_TABLES;
+    ioctl(vgic_fd_, KVM_SET_DEVICE_ATTR, &save_attr);
+  }
+
+  struct kvm_reg_list dummy_list = {};
+  dummy_list.n = 0;
+  if (ioctl(vcpu_fd, KVM_GET_REG_LIST, &dummy_list) < 0 && errno != E2BIG) {
+    perror("KVM_GET_REG_LIST count");
+    return false;
+  }
+  size_t rlsz = sizeof(struct kvm_reg_list) + dummy_list.n * sizeof(uint64_t);
+  auto *rlist = (struct kvm_reg_list *)calloc(1, rlsz);
+  rlist->n = dummy_list.n;
+  if (ioctl(vcpu_fd, KVM_GET_REG_LIST, rlist) < 0) {
+    perror("KVM_GET_REG_LIST");
+    free(rlist);
+    return false;
+  }
+
+  snap.one_regs.clear();
+  snap.one_regs.reserve(rlist->n);
+  for (uint64_t i = 0; i < rlist->n; i++) {
+    uint64_t reg_id = rlist->reg[i];
+    uint64_t size_mask = reg_id & KVM_REG_SIZE_MASK;
+    if (size_mask != KVM_REG_SIZE_U32 && size_mask != KVM_REG_SIZE_U64 &&
+        size_mask != KVM_REG_SIZE_U128)
+      continue;
+
+    Arm64OneReg entry = {};
+    entry.id = reg_id;
+    struct kvm_one_reg oreg = {};
+    oreg.id = reg_id;
+    oreg.addr = (uint64_t)&entry.val[0];
+    if (ioctl(vcpu_fd, KVM_GET_ONE_REG, &oreg) == 0) {
+      snap.one_regs.push_back(entry);
+    }
+  }
+  free(rlist);
+  h.num_one_regs = (uint32_t)snap.one_regs.size();
+#endif
 
   // Virtio device state
   h.vdev_status = vdev_status_;
@@ -801,6 +2325,7 @@ bool Vmm::save_snapshot(Snapshot &snap) {
   }
   memcpy(h.net_mac, net_config_.mac, 6);
 
+#if defined(__x86_64__)
   // XSAVE
   memset(snap.xsave, 0, XSAVE_SIZE);
   // ioctl: KVM_GET_XSAVE2 / KVM_GET_XSAVE
@@ -808,8 +2333,11 @@ bool Vmm::save_snapshot(Snapshot &snap) {
   // Arch Support: x86 only.
   // Important Notes: vCPU ioctl. KVM_GET_XSAVE2 adapts to CPU feature size; falls back
   // to KVM_GET_XSAVE if unsupported on older host kernels.
-  if (ioctl(vcpu_fd_, KVM_GET_XSAVE2, snap.xsave) < 0) {
-    if (ioctl(vcpu_fd_, KVM_GET_XSAVE, snap.xsave) < 0) {
+#ifdef KVM_GET_XSAVE2
+  if (ioctl(vcpu_fd, KVM_GET_XSAVE2, snap.xsave) < 0)
+#endif
+  {
+    if (ioctl(vcpu_fd, KVM_GET_XSAVE, snap.xsave) < 0) {
       perror("get xsave");
       return false;
     }
@@ -826,13 +2354,10 @@ bool Vmm::save_snapshot(Snapshot &snap) {
   msrs->nmsrs = num_msrs_;
   for (uint32_t i = 0; i < num_msrs_; i++)
     msrs->entries[i].index = msr_list_[i];
-  // ioctl: KVM_GET_MSRS
-  // Description: Reads model-specific registers requested in the msrs->entries index array.
-  // Arch Support: x86 only.
-  // Important Notes: vCPU ioctl. Saves MSR values (SYSCALL entrypoints, FS/GS base, TSC, etc.).
-  ioctl(vcpu_fd_, KVM_GET_MSRS, msrs);
+  ioctl(vcpu_fd, KVM_GET_MSRS, msrs);
   snap.msrs.assign(msrs->entries, msrs->entries + num_msrs_);
   free(msrs);
+#endif
 
   // Guest RAM -- mmap a private copy
   snap.ram_size = ram_bytes_;
@@ -1035,9 +2560,10 @@ bool Vmm::restore_snapshot(const Snapshot &snap) {
     const uint8_t *src = snap_ram_;
 
     auto prefault_gpa = [&](uint64_t gpa) {
-      if (gpa == 0 || gpa >= ram_bytes_)
+      uint8_t *hva = gpa_to_hva(gpa, 1);
+      if (!hva)
         return;
-      uint64_t fault_addr = ((uint64_t)ram_ + gpa) & ~(PAGE - 1);
+      uint64_t fault_addr = ((uint64_t)hva) & ~(PAGE - 1);
       uint64_t offset = fault_addr - (uint64_t)ram_;
       size_t page_idx = offset / PAGE;
       bool is_dirty = false;
@@ -1190,6 +2716,8 @@ bool Vmm::restore_snapshot(const Snapshot &snap) {
 
   clock_gettime(CLOCK_MONOTONIC, &ts1);
 
+  int vcpu_fd = vcpus_[0].fd;
+#if defined(__x86_64__)
   // Restore CPUID
   size_t csz = sizeof(kvm_cpuid2) + h.cpuid_nent * sizeof(kvm_cpuid_entry2);
   free(cpuid_);
@@ -1199,96 +2727,66 @@ bool Vmm::restore_snapshot(const Snapshot &snap) {
          h.cpuid_nent * sizeof(kvm_cpuid_entry2));
 
   if (h.tsc_khz > 0) {
-    // ioctl: KVM_SET_TSC_KHZ
-    // Description: Sets the guest vCPU Time Stamp Counter (TSC) frequency in KHz.
-    // Arch Support: x86 only.
-    // Important Notes: vCPU ioctl. Pins TSC frequency to match snapshot state, preventing clock drift.
-    ioctl(vcpu_fd_, KVM_SET_TSC_KHZ, (unsigned long)h.tsc_khz);
+    ioctl(vcpu_fd, KVM_SET_TSC_KHZ, (unsigned long)h.tsc_khz);
   }
 
-  // ioctl: KVM_SET_CPUID2
-  // Description: Restores the CPUID leaves and feature configuration from the snapshot.
-  // Arch Support: x86 only.
-  // Important Notes: vCPU ioctl. Must be configured before restoring registers and running vCPU.
-  if (ioctl(vcpu_fd_, KVM_SET_CPUID2, cpuid_) < 0) {
+  if (ioctl(vcpu_fd, KVM_SET_CPUID2, cpuid_) < 0) {
     perror("set cpuid");
     return false;
   }
-  // ioctl: KVM_SET_MP_STATE
-  // Description: Restores multi-processor execution status (runnable, halted, stopped).
-  // Arch Support: x86, arm64, s390.
-  // Important Notes: vCPU ioctl. Restores vCPU to runnable execution state.
-  if (ioctl(vcpu_fd_, KVM_SET_MP_STATE, &h.mp_state) < 0) {
+#endif
+
+  if (ioctl(vcpu_fd, KVM_SET_MP_STATE, &h.mp_state) < 0) {
     perror("set mp_state");
     return false;
   }
-  // ioctl: KVM_SET_SREGS
-  // Description: Restores special registers (CR0-CR4, EFER, segment selectors/bases, GDT, IDT).
-  // Arch Support: x86 only.
-  // Important Notes: vCPU ioctl. Restores 64-bit long mode, paging tables (CR3), and segment descriptors.
-  if (ioctl(vcpu_fd_, KVM_SET_SREGS, &h.sregs) < 0) {
+
+#if defined(__x86_64__)
+  if (ioctl(vcpu_fd, KVM_SET_SREGS, &h.sregs) < 0) {
     perror("set sregs");
     return false;
   }
-  // ioctl: KVM_SET_REGS
-  // Description: Restores general-purpose registers (RIP, RSP, RAX..R15, RFLAGS).
-  // Arch Support: x86 only.
-  // Important Notes: vCPU ioctl. Restores instruction pointer to the post-snapshot MMIO instruction.
-  if (ioctl(vcpu_fd_, KVM_SET_REGS, &h.regs) < 0) {
+  if (ioctl(vcpu_fd, KVM_SET_REGS, &h.regs) < 0) {
     perror("set regs");
     return false;
   }
-  // ioctl: KVM_SET_XCRS
-  // Description: Restores extended control registers (XCR0) managing AVX/SSE processor state.
-  // Arch Support: x86 only.
-  // Important Notes: vCPU ioctl. Must precede KVM_SET_XSAVE so CPU extended feature masks match.
-  if (ioctl(vcpu_fd_, KVM_SET_XCRS, &h.xcrs) < 0) {
+  if (ioctl(vcpu_fd, KVM_SET_XCRS, &h.xcrs) < 0) {
     perror("set xcrs");
     return false;
   }
-  // ioctl: KVM_SET_XSAVE
-  // Description: Restores extended processor register states (FPU/MMX/SSE/AVX) from snapshot buffer.
-  // Arch Support: x86 only.
-  // Important Notes: vCPU ioctl. Requires XCR0 feature bits to match the saved register masks.
-  if (ioctl(vcpu_fd_, KVM_SET_XSAVE, (void *)snap.xsave) < 0) {
+  if (ioctl(vcpu_fd, KVM_SET_XSAVE, (void *)snap.xsave) < 0) {
     perror("set xsave");
     return false;
   }
-  // ioctl: KVM_SET_DEBUGREGS
-  // Description: Restores hardware debug registers (DR0-DR7).
-  // Arch Support: x86 only.
-  // Important Notes: vCPU ioctl. Restores hardware breakpoint and watchpoint settings.
-  if (ioctl(vcpu_fd_, KVM_SET_DEBUGREGS, &h.debugregs) < 0) {
+  if (ioctl(vcpu_fd, KVM_SET_DEBUGREGS, &h.debugregs) < 0) {
     perror("set debugregs");
     return false;
   }
-  // ioctl: KVM_SET_LAPIC
-  // Description: Restores in-kernel Local APIC state page (APIC registers, timers, vectors).
-  // Arch Support: x86 only.
-  // Important Notes: vCPU ioctl. Reinstates interrupt priority, mask registers, and timer ticks.
-  if (ioctl(vcpu_fd_, KVM_SET_LAPIC, &h.lapic) < 0) {
+  if (ioctl(vcpu_fd, KVM_SET_LAPIC, &h.lapic) < 0) {
     perror("set lapic");
     return false;
   }
-  // ioctl: KVM_SET_VCPU_EVENTS
-  // Description: Injects pending exception or interrupt events preserved during snapshotting.
-  // Arch Support: x86, arm64.
-  // Important Notes: vCPU ioctl. Restores pending interrupts/NMIs without dropping signals.
-  if (ioctl(vcpu_fd_, KVM_SET_VCPU_EVENTS, &h.events) < 0) {
+#elif defined(__aarch64__)
+  for (const auto &entry : snap.one_regs) {
+    struct kvm_one_reg oreg = {};
+    oreg.id = entry.id;
+    oreg.addr = (uint64_t)&entry.val[0];
+    ioctl(vcpu_fd, KVM_SET_ONE_REG, &oreg);
+  }
+#endif
+
+  if (ioctl(vcpu_fd, KVM_SET_VCPU_EVENTS, &h.events) < 0) {
     perror("set events");
     return false;
   }
 
+#if defined(__x86_64__)
   // MSRs
   size_t msz = sizeof(kvm_msrs) + h.num_msrs * sizeof(kvm_msr_entry);
   auto *msrs = (kvm_msrs *)calloc(1, msz);
   msrs->nmsrs = h.num_msrs;
   memcpy(msrs->entries, snap.msrs.data(), h.num_msrs * sizeof(kvm_msr_entry));
-  // ioctl: KVM_SET_MSRS
-  // Description: Writes model-specific registers from the snapshot list back to the vCPU.
-  // Arch Support: x86 only.
-  // Important Notes: vCPU ioctl. Restores kernel system call entrypoints, segment bases, and MTRRs.
-  ioctl(vcpu_fd_, KVM_SET_MSRS, msrs);
+  ioctl(vcpu_fd, KVM_SET_MSRS, msrs);
   free(msrs);
 
   // IRQ chips
@@ -1324,6 +2822,7 @@ bool Vmm::restore_snapshot(const Snapshot &snap) {
     perror("set pit");
     return false;
   }
+#endif
 
   // Restore virtio device state
   vdev_status_ = h.vdev_status;
@@ -1411,7 +2910,7 @@ bool Vmm::save_snapshot_file(const char *path) {
   printf("[VMM] snapshot: %zu/%zu pages dirty (%.0f%%)\n", dirty_count,
          total_pages, dirty_count * 100.0 / total_pages);
 
-  int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
   if (fd < 0) {
     perror("open snap");
     return false;
@@ -1420,6 +2919,7 @@ bool Vmm::save_snapshot_file(const char *path) {
   ssize_t nw;
   nw = write(fd, &snap.hdr, sizeof(snap.hdr));
   (void)nw;
+#if defined(__x86_64__)
   nw = write(fd, snap.xsave, snap.hdr.xsave_size);
   (void)nw;
   nw = write(fd, snap.cpuid.data(),
@@ -1427,6 +2927,11 @@ bool Vmm::save_snapshot_file(const char *path) {
   (void)nw;
   nw = write(fd, snap.msrs.data(), snap.msrs.size() * sizeof(kvm_msr_entry));
   (void)nw;
+#elif defined(__aarch64__)
+  nw = write(fd, snap.one_regs.data(),
+             snap.one_regs.size() * sizeof(Arm64OneReg));
+  (void)nw;
+#endif
   nw = write(fd, bitmap.data(), bm_bytes);
   (void)nw;
 
@@ -1451,14 +2956,14 @@ bool Vmm::restore_snapshot_file(const char *path) {
   struct timespec tf0, tf1, tf2, tf3;
   clock_gettime(CLOCK_MONOTONIC, &tf0);
 
-  int fd = open(path, O_RDONLY);
+  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
   if (fd < 0) {
     perror("open snap");
     return false;
   }
 
   struct stat st;
-  if (fstat(fd, &st) < 0) {
+  if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
     perror("fstat snap");
     close(fd);
     return false;
@@ -1487,7 +2992,17 @@ bool Vmm::restore_snapshot_file(const char *path) {
   p += sizeof(snap.hdr);
   remain -= sizeof(snap.hdr);
 
-  if (remain < snap.hdr.xsave_size) {
+  if (snap.hdr.magic != SNAP_MAGIC || snap.hdr.version != SNAP_VERSION ||
+      snap.hdr.ram_mb < 16 || snap.hdr.ram_mb != ram_mb_) {
+    fprintf(stderr, "invalid snapshot header\n");
+    munmap(map, st.st_size);
+    close(fd);
+    return false;
+  }
+
+#if defined(__x86_64__)
+  if (snap.hdr.xsave_size > XSAVE_SIZE || remain < snap.hdr.xsave_size) {
+    fprintf(stderr, "invalid snapshot xsave_size=%u\n", snap.hdr.xsave_size);
     munmap(map, st.st_size);
     close(fd);
     return false;
@@ -1496,7 +3011,13 @@ bool Vmm::restore_snapshot_file(const char *path) {
   p += snap.hdr.xsave_size;
   remain -= snap.hdr.xsave_size;
 
-  size_t csz = snap.hdr.cpuid_nent * sizeof(kvm_cpuid_entry2);
+  if (snap.hdr.cpuid_nent > 1024) {
+    fprintf(stderr, "invalid snapshot cpuid_nent=%u\n", snap.hdr.cpuid_nent);
+    munmap(map, st.st_size);
+    close(fd);
+    return false;
+  }
+  size_t csz = (size_t)snap.hdr.cpuid_nent * sizeof(kvm_cpuid_entry2);
   if (remain < csz) {
     munmap(map, st.st_size);
     close(fd);
@@ -1507,7 +3028,13 @@ bool Vmm::restore_snapshot_file(const char *path) {
   p += csz;
   remain -= csz;
 
-  size_t msz = snap.hdr.num_msrs * sizeof(kvm_msr_entry);
+  if (snap.hdr.num_msrs > MAX_MSRS) {
+    fprintf(stderr, "invalid snapshot num_msrs=%u\n", snap.hdr.num_msrs);
+    munmap(map, st.st_size);
+    close(fd);
+    return false;
+  }
+  size_t msz = (size_t)snap.hdr.num_msrs * sizeof(kvm_msr_entry);
   if (remain < msz) {
     munmap(map, st.st_size);
     close(fd);
@@ -1517,9 +3044,27 @@ bool Vmm::restore_snapshot_file(const char *path) {
   memcpy(snap.msrs.data(), p, msz);
   p += msz;
   remain -= msz;
+#elif defined(__aarch64__)
+  if (snap.hdr.num_one_regs > 4096) {
+    munmap(map, st.st_size);
+    close(fd);
+    return false;
+  }
+  size_t rsz = (size_t)snap.hdr.num_one_regs * sizeof(Arm64OneReg);
+  if (remain < rsz) {
+    munmap(map, st.st_size);
+    close(fd);
+    return false;
+  }
+  snap.one_regs.resize(snap.hdr.num_one_regs);
+  memcpy(snap.one_regs.data(), p, rsz);
+  p += rsz;
+  remain -= rsz;
+#endif
 
+  size_t max_bm = ((size_t)snap.hdr.ram_mb * 256ULL + 7ULL) / 8ULL;
   if (snap.hdr.bitmap_bytes > 0) {
-    if (remain < snap.hdr.bitmap_bytes) {
+    if (snap.hdr.bitmap_bytes > max_bm || remain < snap.hdr.bitmap_bytes) {
       munmap(map, st.st_size);
       close(fd);
       return false;
@@ -1640,10 +3185,41 @@ void Vmm::cleanup() {
     snap_fd_ = -1;
   }
 
-  if (kvm_run_)
-    munmap(kvm_run_, run_mmap_sz_);
-  if (vcpu_fd_ >= 0)
-    close(vcpu_fd_);
+  // Stop and destroy virtio-blk devices before tearing down RAM/VM
+  for (int i = 0; i < num_blk_devs_; i++) {
+    if (blk_devs_[i]) {
+      blk_deactivate(blk_devs_[i]);
+      for (int q = 0; q < MAX_BLK_QUEUES; q++)
+        blk_devs_[i]->rings[q].destroy();
+      if (blk_devs_[i]->fd >= 0)
+        close(blk_devs_[i]->fd);
+      delete blk_devs_[i];
+      blk_devs_[i] = nullptr;
+    }
+  }
+  num_blk_devs_ = 0;
+
+  for (auto &vc : vcpus_) {
+    if (vc.run) {
+      munmap(vc.run, run_mmap_sz_);
+      vc.run = nullptr;
+    }
+    if (vc.fd >= 0) {
+      close(vc.fd);
+      vc.fd = -1;
+    }
+#if defined(__x86_64__)
+    if (vc.cpuid) {
+      free(vc.cpuid);
+      vc.cpuid = nullptr;
+    }
+#endif
+  }
+  vcpus_.clear();
+#if defined(__aarch64__)
+  if (vgic_fd_ >= 0)
+    close(vgic_fd_);
+#endif
   if (vm_fd_ >= 0)
     close(vm_fd_);
   if (kvm_fd_ >= 0)
@@ -1662,21 +3238,27 @@ void Vmm::cleanup() {
     if (q.call_fd >= 0)
       close(q.call_fd);
   }
+#if defined(__x86_64__)
   free(cpuid_);
+#endif
 
   if (virtiofsd_pid_ > 0) {
     kill(virtiofsd_pid_, SIGTERM);
     waitpid(virtiofsd_pid_, nullptr, 0);
   }
 
-  kvm_run_ = nullptr;
-  vcpu_fd_ = vm_fd_ = kvm_fd_ = -1;
+  vm_fd_ = kvm_fd_ = -1;
+#if defined(__aarch64__)
+  vgic_fd_ = -1;
+#endif
   ram_ = nullptr;
   ram_memfd_ = -1;
   tap_fd_ = -1;
   vhost_fd_ = -1;
   vu_sock_ = vu_backend_sock_ = -1;
+#if defined(__x86_64__)
   cpuid_ = nullptr;
+#endif
   virtiofsd_pid_ = -1;
 }
 
@@ -1688,8 +3270,11 @@ static void usage(const char *prog) {
   fprintf(
       stderr,
       "Usage:\n"
-      "  %s boot   <bzImage> <initrd> --share <dir> [--snapshot <path>] [--ram "
-      "<mb>]\n"
+      "  %s boot   <bzImage|vmlinux> <initrd|none> [--cpus <N>] [--ram <mb>] [--thp] [--hugetlb]\n"
+      "            [--core-scheduling] [--jail] [--uid <u32>] [--gid <u32>]\n"
+      "            [--seccomp] [--landlock] [--disk <path>[,ro][,direct]]... [--disk-queues <Q>]\n"
+      "            [--disk-queue-size <S>] [--no-io-uring] [--tap <tap>] [--mac <mac>]\n"
+      "            [--share <dir>] [--cmdline <extra>] [--snapshot <path>]\n"
       "  %s restore <snapshot> [--share <dir>] --config <json-file>\n"
       "  %s clone   <snapshot> <count> [--share <dir>] --config <json-file>\n"
       "\n"
@@ -1863,14 +3448,41 @@ static bool parse_config(const char *path, VmConfig &cfg) {
   return true;
 }
 
+static bool is_safe_config_val(const char *s) {
+  for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+    if (*p == '\n' || *p == '\r' || *p == '"' || *p < 0x20)
+      return false;
+  }
+  return true;
+}
+
+static bool is_safe_env_key(const char *s) {
+  if (!s || !s[0])
+    return false;
+  for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+    if (!((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
+          (*p >= '0' && *p <= '9') || *p == '_'))
+      return false;
+  }
+  return true;
+}
+
 static void write_config_to_share(const char *share_dir, const VmConfig &cfg) {
   if (!share_dir)
     return;
 
-  if (cfg.entrypoint[0]) {
-    char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/.entrypoint", share_dir);
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  // Open share directory with O_NOFOLLOW|O_DIRECTORY and write via openat(O_NOFOLLOW)
+  // to prevent guest-planted symlinks from overwriting arbitrary host files.
+  int dir_fd = open(share_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (dir_fd < 0) {
+    perror("open share_dir");
+    return;
+  }
+
+  if (cfg.entrypoint[0] && is_safe_config_val(cfg.entrypoint)) {
+    unlinkat(dir_fd, ".entrypoint", 0);
+    int fd = openat(dir_fd, ".entrypoint",
+                    O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
     if (fd >= 0) {
       ssize_t nw;
       nw = ::write(fd, cfg.entrypoint, strlen(cfg.entrypoint));
@@ -1881,23 +3493,31 @@ static void write_config_to_share(const char *share_dir, const VmConfig &cfg) {
     }
   }
 
-  char path[PATH_MAX];
-  snprintf(path, sizeof(path), "%s/.vmconfig", share_dir);
-  FILE *f = fopen(path, "w");
-  if (!f)
+  unlinkat(dir_fd, ".vmconfig", 0);
+  int cfg_fd = openat(dir_fd, ".vmconfig",
+                      O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+  close(dir_fd);
+  if (cfg_fd < 0)
     return;
-  if (cfg.hostname[0])
+  FILE *f = fdopen(cfg_fd, "w");
+  if (!f) {
+    close(cfg_fd);
+    return;
+  }
+  if (cfg.hostname[0] && is_safe_config_val(cfg.hostname))
     fprintf(f, "HOSTNAME=%s\n", cfg.hostname);
-  if (cfg.ip[0])
+  if (cfg.ip[0] && is_safe_config_val(cfg.ip))
     fprintf(f, "NET_IP=%s\n", cfg.ip);
-  if (cfg.gateway[0])
+  if (cfg.gateway[0] && is_safe_config_val(cfg.gateway))
     fprintf(f, "NET_GW=%s\n", cfg.gateway);
   if (cfg.has_net)
     fprintf(f, "NET_MAC=%02x:%02x:%02x:%02x:%02x:%02x\n", cfg.mac[0],
             cfg.mac[1], cfg.mac[2], cfg.mac[3], cfg.mac[4], cfg.mac[5]);
   for (int i = 0; i < cfg.num_env; i++) {
-    fprintf(f, "export %s=\"%s\"\n", cfg.env[i].key, cfg.env[i].val);
-    fprintf(f, "ENV_%s=\"%s\"\n", cfg.env[i].key, cfg.env[i].val);
+    if (is_safe_env_key(cfg.env[i].key) && is_safe_config_val(cfg.env[i].val)) {
+      fprintf(f, "export %s=\"%s\"\n", cfg.env[i].key, cfg.env[i].val);
+      fprintf(f, "ENV_%s=\"%s\"\n", cfg.env[i].key, cfg.env[i].val);
+    }
   }
   fclose(f);
 }
@@ -1935,29 +3555,156 @@ int main(int argc, char **argv) {
     const char *share_dir = find_arg(argc, argv, "--share");
     const char *snap_path = find_arg(argc, argv, "--snapshot");
     const char *ram_str = find_arg(argc, argv, "--ram");
+    const char *cpus_str = find_arg(argc, argv, "--cpus");
+    const char *dq_str = find_arg(argc, argv, "--disk-queues");
+    const char *dqsz_str = find_arg(argc, argv, "--disk-queue-size");
+    const char *tap_name = find_arg(argc, argv, "--tap");
+    const char *mac_str = find_arg(argc, argv, "--mac");
+    const char *extra_cmdline = find_arg(argc, argv, "--cmdline");
+    const char *override_cmdline = find_arg(argc, argv, "--cmdline-override");
 
-    size_t ram_mb = ram_str ? (size_t)atoi(ram_str) : 64;
-    Vmm vmm(ram_mb);
+    struct DiskArg {
+      std::string path;
+      bool readonly = false;
+      bool direct_io = false;
+    };
+    std::vector<DiskArg> disks;
+    for (int i = 1; i < argc - 1; i++) {
+      if (strcmp(argv[i], "--disk") == 0) {
+        std::string spec = argv[i + 1];
+        DiskArg da;
+        size_t pos = 0;
+        bool first = true;
+        while (pos <= spec.size()) {
+          size_t comma = spec.find(',', pos);
+          std::string tok = (comma == std::string::npos)
+                                ? spec.substr(pos)
+                                : spec.substr(pos, comma - pos);
+          if (first) {
+            da.path = tok;
+            first = false;
+          } else if (tok == "ro" || tok == "readonly=on" || tok == "readonly=true") {
+            da.readonly = true;
+          } else if (tok == "rw" || tok == "readonly=off") {
+            da.readonly = false;
+          } else if (tok == "direct" || tok == "direct=on" || tok == "direct=true") {
+            da.direct_io = true;
+          } else if (tok == "buffered" || tok == "direct=off") {
+            da.direct_io = false;
+          }
+          if (comma == std::string::npos)
+            break;
+          pos = comma + 1;
+        }
+        if (!da.path.empty())
+          disks.push_back(da);
+      }
+    }
+
+    size_t ram_mb = ram_str ? (size_t)strtoull(ram_str, nullptr, 10) : 64;
+    int num_vcpus = cpus_str ? atoi(cpus_str) : 1;
+    if (num_vcpus < 1)
+      num_vcpus = 1;
+    if (num_vcpus > MAX_VCPUS)
+      num_vcpus = MAX_VCPUS;
+
+    int disk_queues = 1;
+    if (dq_str) {
+      if (strcmp(dq_str, "vcpus") == 0 || strcmp(dq_str, "auto") == 0)
+        disk_queues = num_vcpus;
+      else
+        disk_queues = atoi(dq_str);
+    }
+    if (disk_queues < 1)
+      disk_queues = 1;
+    if (disk_queues > MAX_BLK_QUEUES)
+      disk_queues = MAX_BLK_QUEUES;
+
+    uint32_t disk_queue_size = dqsz_str ? (uint32_t)atoi(dqsz_str) : 256;
+
+    Vmm vmm(ram_mb, num_vcpus);
+    if (has_flag(argc, argv, "--hugetlb"))
+      vmm.set_hugetlb(true);
+    if (has_flag(argc, argv, "--thp")) {
+      vmm.set_thp(true);
+      if (!share_dir)
+        vmm.set_anon_ram(true);
+    }
+    if (has_flag(argc, argv, "--core-scheduling") ||
+        has_flag(argc, argv, "--core-scheduling=vm")) {
+      vmm.set_core_scheduling(true);
+    }
+    if (has_flag(argc, argv, "--no-io-uring")) {
+      vmm.set_io_uring(false);
+    }
+    bool opt_jail = has_flag(argc, argv, "--jail");
+    bool opt_seccomp = opt_jail || has_flag(argc, argv, "--seccomp");
+    bool opt_landlock = opt_jail || has_flag(argc, argv, "--landlock");
+    const char *uid_str = find_arg(argc, argv, "--uid");
+    const char *gid_str = find_arg(argc, argv, "--gid");
+    uid_t jail_uid = uid_str ? (uid_t)strtoul(uid_str, nullptr, 10) : 65534;
+    gid_t jail_gid = gid_str ? (gid_t)strtoul(gid_str, nullptr, 10) : 65534;
+    if (opt_jail || opt_seccomp || opt_landlock) {
+      vmm.set_jail(opt_jail, jail_uid, jail_gid, opt_seccomp, opt_landlock);
+    }
     // Optimization: skip manual zeroing -- memfd memory is kernel-zeroed on
     // fault
     if (!vmm.init(false))
       return 1;
+
+    if (override_cmdline)
+      vmm.set_cmdline(override_cmdline);
 
     if (share_dir) {
       if (!vmm.start_virtiofsd(share_dir))
         return 1;
     }
 
-    vmm.setup_virtio_fs(true);
+    // Preserve legacy virtio-fs/net MMIO slots when not in raw-disk-only mode
+    bool attach_fs = (share_dir != nullptr) || (snap_path != nullptr) || disks.empty();
+    if (attach_fs)
+      vmm.setup_virtio_fs(true);
 
-    uint8_t boot_mac[6] = {0x52, 0x54, 0x00, 0x12, 0x34, 0x56};
-    vmm.setup_virtio_net(boot_mac, true);
+    bool attach_net = (tap_name != nullptr) || (snap_path != nullptr) || disks.empty();
+    if (attach_net) {
+      uint8_t boot_mac[6] = {0x52, 0x54, 0x00, 0x12, 0x34, 0x56};
+      if (mac_str)
+        parse_mac(mac_str, boot_mac);
+      vmm.setup_virtio_net(boot_mac, true);
+      if (tap_name) {
+        if (!vmm.connect_tap(tap_name))
+          return 1;
+      }
+    }
+
+    for (const auto &d : disks) {
+      if (!vmm.add_virtio_blk(d.path.c_str(), d.readonly, d.direct_io,
+                              disk_queues, disk_queue_size, true))
+        return 1;
+    }
+
+    // If booting directly from a raw/loop root disk without initrd, default root=/dev/vda
+    bool no_initrd = (!initrd || !initrd[0] || strcmp(initrd, "none") == 0);
+    if (no_initrd && !disks.empty()) {
+      bool has_root = (extra_cmdline && strstr(extra_cmdline, "root=") != nullptr) ||
+                      (override_cmdline && strstr(override_cmdline, "root=") != nullptr);
+      if (!has_root)
+        vmm.append_cmdline("root=/dev/vda rw");
+    }
+    if (extra_cmdline)
+      vmm.append_cmdline(extra_cmdline);
 
     if (!vmm.setup_bios() || !vmm.load_bzimage(kernel) ||
         !vmm.load_initrd(initrd) || !vmm.setup_cpu())
       return 1;
 
-    printf("[VMM] booting...\n");
+    // Apply VMM jail (privilege drop + NO_NEW_PRIVS + Landlock + seccomp) right before guest execution
+    if (!vmm.apply_jail())
+      return 1;
+
+    printf("[VMM] booting (%d vCPU, %zu MiB RAM, %zu disk%s)...\n",
+           vmm.num_vcpus(), ram_mb, disks.size(),
+           disks.size() == 1 ? "" : "s");
     int rc = vmm.run();
 
     if (rc == 1 && snap_path) {
@@ -2110,42 +3857,98 @@ int main(int argc, char **argv) {
 
     Snapshot golden;
     {
-      int fd = open(snap_path, O_RDONLY);
+      auto read_exact = [](int fd, void *dst, size_t len) -> bool {
+        size_t rd = 0;
+        while (rd < len) {
+          ssize_t n = ::read(fd, (uint8_t *)dst + rd, len - rd);
+          if (n < 0) {
+            if (errno == EINTR)
+              continue;
+            return false;
+          }
+          if (n == 0)
+            return false;
+          rd += (size_t)n;
+        }
+        return true;
+      };
+
+      int fd = open(snap_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
       if (fd < 0) {
         perror("open snap");
         return 1;
       }
-      if (::read(fd, &golden.hdr, sizeof(golden.hdr)) != sizeof(golden.hdr)) {
+      if (!read_exact(fd, &golden.hdr, sizeof(golden.hdr))) {
         perror("read hdr");
         close(fd);
         return 1;
       }
-      ssize_t nr;
-      nr = ::read(fd, golden.xsave, golden.hdr.xsave_size);
-      (void)nr;
-      golden.cpuid.resize(golden.hdr.cpuid_nent);
-      nr = ::read(fd, golden.cpuid.data(),
-                  golden.hdr.cpuid_nent * sizeof(kvm_cpuid_entry2));
-      (void)nr;
-      golden.msrs.resize(golden.hdr.num_msrs);
-      nr = ::read(fd, golden.msrs.data(),
-                  golden.hdr.num_msrs * sizeof(kvm_msr_entry));
-      (void)nr;
-      if (golden.hdr.bitmap_bytes > 0) {
-        golden.dirty_bitmap.resize(golden.hdr.bitmap_bytes);
-        nr = ::read(fd, golden.dirty_bitmap.data(), golden.hdr.bitmap_bytes);
-        (void)nr;
+      if (golden.hdr.magic != SNAP_MAGIC ||
+          golden.hdr.version != SNAP_VERSION || golden.hdr.ram_mb < 16 ||
+          golden.hdr.ram_mb > (1U << 20)) {
+        fprintf(stderr, "invalid snapshot header\n");
+        close(fd);
+        return 1;
       }
-      golden.ram_size = golden.hdr.ram_mb * 1024ULL * 1024;
+#if defined(__x86_64__)
+      if (golden.hdr.xsave_size > XSAVE_SIZE || golden.hdr.cpuid_nent > 1024 ||
+          golden.hdr.num_msrs > MAX_MSRS) {
+        fprintf(stderr, "invalid snapshot metadata bounds\n");
+        close(fd);
+        return 1;
+      }
+      if (!read_exact(fd, golden.xsave, golden.hdr.xsave_size)) {
+        close(fd);
+        return 1;
+      }
+      golden.cpuid.resize(golden.hdr.cpuid_nent);
+      if (!read_exact(fd, golden.cpuid.data(),
+                      (size_t)golden.hdr.cpuid_nent *
+                          sizeof(kvm_cpuid_entry2))) {
+        close(fd);
+        return 1;
+      }
+      golden.msrs.resize(golden.hdr.num_msrs);
+      if (!read_exact(fd, golden.msrs.data(),
+                      (size_t)golden.hdr.num_msrs * sizeof(kvm_msr_entry))) {
+        close(fd);
+        return 1;
+      }
+#elif defined(__aarch64__)
+      if (golden.hdr.num_one_regs > 4096) {
+        close(fd);
+        return 1;
+      }
+      golden.one_regs.resize(golden.hdr.num_one_regs);
+      if (!read_exact(fd, golden.one_regs.data(),
+                      (size_t)golden.hdr.num_one_regs * sizeof(Arm64OneReg))) {
+        close(fd);
+        return 1;
+      }
+#endif
+      size_t max_bm = ((size_t)golden.hdr.ram_mb * 256ULL + 7ULL) / 8ULL;
+      if (golden.hdr.bitmap_bytes > 0) {
+        if (golden.hdr.bitmap_bytes > max_bm) {
+          close(fd);
+          return 1;
+        }
+        golden.dirty_bitmap.resize(golden.hdr.bitmap_bytes);
+        if (!read_exact(fd, golden.dirty_bitmap.data(),
+                        golden.hdr.bitmap_bytes)) {
+          close(fd);
+          return 1;
+        }
+      }
+      golden.ram_size = (size_t)golden.hdr.ram_mb * 1024ULL * 1024ULL;
       golden.ram = mmap(nullptr, golden.ram_size, PROT_READ | PROT_WRITE,
                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-      size_t rd = 0;
-      while (rd < golden.ram_size) {
-        ssize_t n =
-            ::read(fd, (uint8_t *)golden.ram + rd, golden.ram_size - rd);
-        if (n <= 0)
-          break;
-        rd += n;
+      if (golden.ram == MAP_FAILED ||
+          !read_exact(fd, golden.ram, golden.ram_size)) {
+        fprintf(stderr, "failed to read snapshot RAM\n");
+        if (golden.ram != MAP_FAILED)
+          munmap(golden.ram, golden.ram_size);
+        close(fd);
+        return 1;
       }
       close(fd);
     }

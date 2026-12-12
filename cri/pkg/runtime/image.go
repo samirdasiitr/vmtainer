@@ -56,8 +56,8 @@ func NewImageService(st *store.Store, dataDir string) *ImageService {
 //  6. Persist ImageMeta
 func (s *ImageService) PullImage(ctx context.Context, req *runtimev1.PullImageRequest) (*runtimev1.PullImageResponse, error) {
 	ref := req.GetImage().GetImage()
-	if ref == "" {
-		return nil, fmt.Errorf("image: PullImage: empty image reference")
+	if ref == "" || strings.HasPrefix(ref, "-") || strings.ContainsAny(ref, "\r\n\x00") {
+		return nil, fmt.Errorf("image: PullImage: invalid image reference %q", ref)
 	}
 
 	log := logrus.WithField("image", ref)
@@ -137,7 +137,7 @@ func (s *ImageService) PullImage(ctx context.Context, req *runtimev1.PullImageRe
 	exportCmd := exec.CommandContext(ctx, "docker", "export", containerID)
 	exportCmd.Stdout = nil // will be piped
 
-	tarCmd := exec.CommandContext(ctx, "tar", "-x", "--overwrite", "-C", rootfsDir)
+	tarCmd := exec.CommandContext(ctx, "tar", "-x", "--no-same-owner", "--no-same-permissions", "--no-overwrite-dir", "-C", rootfsDir)
 
 	// Pipe docker export → tar
 	tarCmd.Stdin, err = exportCmd.StdoutPipe()
