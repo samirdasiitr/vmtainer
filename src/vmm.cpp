@@ -154,6 +154,10 @@ static bool install_seccomp_filter() {
   allow_nr(__NR_pwritev);
   allow_nr(__NR_fdatasync);
   allow_nr(__NR_fsync);
+  allow_nr(__NR_ftruncate);
+#ifdef __NR_fallocate
+  allow_nr(__NR_fallocate);
+#endif
 #ifdef __NR_io_uring_enter
   allow_nr(__NR_io_uring_enter);
 #endif
@@ -3191,6 +3195,8 @@ void Vmm::cleanup() {
       blk_deactivate(blk_devs_[i]);
       for (int q = 0; q < MAX_BLK_QUEUES; q++)
         blk_devs_[i]->rings[q].destroy();
+      if (blk_devs_[i]->qcow2)
+        blk_devs_[i]->qcow2->close_image();
       if (blk_devs_[i]->fd >= 0)
         close(blk_devs_[i]->fd);
       delete blk_devs_[i];
@@ -3272,7 +3278,7 @@ static void usage(const char *prog) {
       "Usage:\n"
       "  %s boot   <bzImage|vmlinux> <initrd|none> [--cpus <N>] [--ram <mb>] [--thp] [--hugetlb]\n"
       "            [--core-scheduling] [--jail] [--uid <u32>] [--gid <u32>]\n"
-      "            [--seccomp] [--landlock] [--disk <path>[,ro][,direct]]... [--disk-queues <Q>]\n"
+      "            [--seccomp] [--landlock] [--disk <path>[,ro][,direct][,qcow2|raw]]... [--disk-queues <Q>]\n"
       "            [--disk-queue-size <S>] [--no-io-uring] [--tap <tap>] [--mac <mac>]\n"
       "            [--share <dir>] [--cmdline <extra>] [--snapshot <path>]\n"
       "  %s restore <snapshot> [--share <dir>] --config <json-file>\n"
@@ -3567,6 +3573,7 @@ int main(int argc, char **argv) {
       std::string path;
       bool readonly = false;
       bool direct_io = false;
+      DiskFormat format = DiskFormat::AUTO;
     };
     std::vector<DiskArg> disks;
     for (int i = 1; i < argc - 1; i++) {
@@ -3591,6 +3598,12 @@ int main(int argc, char **argv) {
             da.direct_io = true;
           } else if (tok == "buffered" || tok == "direct=off") {
             da.direct_io = false;
+          } else if (tok == "qcow2" || tok == "format=qcow2" || tok == "image_type=qcow2") {
+            da.format = DiskFormat::QCOW2;
+          } else if (tok == "raw" || tok == "format=raw" || tok == "image_type=raw") {
+            da.format = DiskFormat::RAW;
+          } else if (tok == "format=auto") {
+            da.format = DiskFormat::AUTO;
           }
           if (comma == std::string::npos)
             break;
@@ -3679,7 +3692,7 @@ int main(int argc, char **argv) {
 
     for (const auto &d : disks) {
       if (!vmm.add_virtio_blk(d.path.c_str(), d.readonly, d.direct_io,
-                              disk_queues, disk_queue_size, true))
+                              disk_queues, disk_queue_size, true, d.format))
         return 1;
     }
 

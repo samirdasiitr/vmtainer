@@ -1200,7 +1200,7 @@ void IoUringQueue::cqe_seen() {
 
 bool Vmm::add_virtio_blk(const char *path, bool readonly, bool direct_io,
                          int num_queues, uint32_t queue_size,
-                         bool add_cmdline) {
+                         bool add_cmdline, DiskFormat format) {
     if (!path || !path[0]) {
         fprintf(stderr, "[VMM] virtio-blk: empty disk path\n");
         return false;
@@ -1230,9 +1230,29 @@ bool Vmm::add_virtio_blk(const char *path, bool readonly, bool direct_io,
         return false;
     }
 
+    bool is_qcow2 = false;
+    if (format == DiskFormat::QCOW2) {
+        is_qcow2 = true;
+    } else if (format == DiskFormat::AUTO && S_ISREG(st.st_mode)) {
+        is_qcow2 = Qcow2Image::probe_fd(fd);
+    }
+
     uint64_t size_bytes = 0;
     uint32_t logical_bs = 512;
-    if (S_ISBLK(st.st_mode)) {
+    std::unique_ptr<Qcow2Image> qcow2_img;
+
+    if (is_qcow2) {
+        close(fd);
+        fd = -1;
+        qcow2_img = std::make_unique<Qcow2Image>();
+        if (!qcow2_img->open_image(path, readonly, actual_direct)) {
+            fprintf(stderr, "[VMM] virtio-blk: failed to open qcow2 image %s\n", path);
+            return false;
+        }
+        size_bytes = qcow2_img->virtual_size();
+        actual_direct = qcow2_img->direct_io();
+        logical_bs = 512;
+    } else if (S_ISBLK(st.st_mode)) {
         if (ioctl(fd, BLKGETSIZE64, &size_bytes) < 0) {
             perror("BLKGETSIZE64");
             close(fd);
@@ -1249,7 +1269,7 @@ bool Vmm::add_virtio_blk(const char *path, bool readonly, bool direct_io,
     if (size_bytes < 512) {
         fprintf(stderr, "[VMM] virtio-blk: %s too small (%llu bytes)\n",
                 path, (unsigned long long)size_bytes);
-        close(fd);
+        if (fd >= 0) close(fd);
         return false;
     }
 
@@ -1264,6 +1284,7 @@ bool Vmm::add_virtio_blk(const char *path, bool readonly, bool direct_io,
     auto *dev = new VirtioBlkDev();
     dev->index = idx;
     dev->fd = fd;
+    dev->qcow2 = std::move(qcow2_img);
     dev->readonly = readonly;
     dev->direct_io = actual_direct;
     dev->size_bytes = size_bytes;
@@ -1276,7 +1297,8 @@ bool Vmm::add_virtio_blk(const char *path, bool readonly, bool direct_io,
     // Pre-create opcode-restricted io_uring rings BEFORE apply_jail()
     bool uring_ok = false;
     if (use_io_uring_) {
-        uint32_t ring_entries = (qsz * 2U > 512U) ? (qsz * 2U) : 512U;
+        uint32_t min_ring = dev->qcow2 ? 1024U : 512U;
+        uint32_t ring_entries = std::max(min_ring, qsz * (dev->qcow2 ? 4U : 2U));
         bool require_restricted = use_jail_ || use_seccomp_;
         uring_ok = true;
         for (int q = 0; q < num_queues; q++) {
@@ -1319,14 +1341,27 @@ bool Vmm::add_virtio_blk(const char *path, bool readonly, bool direct_io,
         strncat(cmdline_, mmio_param, sizeof(cmdline_) - strlen(cmdline_) - 1);
     }
 
-    printf("[VMM] virtio-blk vd%c: %s (%llu MiB, bs=%u, %s, %s, %s, queues=%d, qsize=%u, irq=%u)\n",
-           'a' + idx, path,
-           (unsigned long long)(size_bytes >> 20),
-           logical_bs,
-           readonly ? "ro" : "rw",
-           actual_direct ? "direct" : "buffered",
-           uring_ok ? "io_uring" : "sync",
-           num_queues, qsz, dev->irq);
+    if (dev->qcow2) {
+        printf("[VMM] virtio-blk vd%c: %s (%llu MiB, qcow2 v%u, cluster=%uK, backing=%d, %s, %s, %s, queues=%d, qsize=%u, irq=%u)\n",
+               'a' + idx, path,
+               (unsigned long long)(size_bytes >> 20),
+               dev->qcow2->version(),
+               dev->qcow2->cluster_size() >> 10,
+               dev->qcow2->backing_depth(),
+               readonly ? "ro" : "rw",
+               actual_direct ? "direct" : "buffered",
+               uring_ok ? "io_uring" : "sync",
+               num_queues, qsz, dev->irq);
+    } else {
+        printf("[VMM] virtio-blk vd%c: %s (%llu MiB, bs=%u, %s, %s, %s, queues=%d, qsize=%u, irq=%u)\n",
+               'a' + idx, path,
+               (unsigned long long)(size_bytes >> 20),
+               logical_bs,
+               readonly ? "ro" : "rw",
+               actual_direct ? "direct" : "buffered",
+               uring_ok ? "io_uring" : "sync",
+               num_queues, qsz, dev->irq);
+    }
     return true;
 }
 
@@ -2034,6 +2069,691 @@ void Vmm::blk_worker_io_uring(Vmm *vmm, VirtioBlkDev *dev, int qidx,
     free(bounce);
 }
 
+// ---------------------------------------------------------------------------
+// Native QCOW2 multiqueue workers (async io_uring batched + sync fallback)
+// ---------------------------------------------------------------------------
+
+static int slice_iovecs(const struct iovec *src, int src_niov,
+                        size_t rel_off, size_t len,
+                        struct iovec *dst, int dst_cap) {
+    int out = 0;
+    size_t skip = rel_off;
+    size_t rem = len;
+    for (int i = 0; i < src_niov && rem > 0; i++) {
+        size_t slen = src[i].iov_len;
+        if (skip >= slen) {
+            skip -= slen;
+            continue;
+        }
+        size_t take = std::min(rem, slen - skip);
+        if (out >= dst_cap) return -1;
+        dst[out].iov_base = (uint8_t *)src[i].iov_base + skip;
+        dst[out].iov_len  = take;
+        out++;
+        skip = 0;
+        rem -= take;
+    }
+    return (rem == 0) ? out : -1;
+}
+
+static void zero_iov_slice(const struct iovec *src, int src_niov,
+                           size_t rel_off, size_t len) {
+    size_t skip = rel_off;
+    size_t rem = len;
+    for (int i = 0; i < src_niov && rem > 0; i++) {
+        size_t slen = src[i].iov_len;
+        if (skip >= slen) {
+            skip -= slen;
+            continue;
+        }
+        size_t take = std::min(rem, slen - skip);
+        memset((uint8_t *)src[i].iov_base + skip, 0, take);
+        skip = 0;
+        rem -= take;
+    }
+}
+
+struct QcowReqSlot {
+    bool     in_use        = false;
+    uint16_t head          = 0;
+    uint8_t *status_ptr    = nullptr;
+    uint32_t used_len      = 1;
+    uint32_t remaining_ops = 0;
+    bool     any_error     = false;
+};
+
+struct QcowSubOp {
+    bool     in_use   = false;
+    uint16_t req_head = 0;
+    int      fd       = -1;
+    uint64_t host_off = 0;
+    uint32_t req_type = 0;
+    size_t   len      = 0;
+    size_t   done     = 0;
+    int      niov     = 0;
+    struct iovec iovs[128];
+};
+
+void Vmm::blk_worker_qcow2_io_uring(Vmm *vmm, VirtioBlkDev *dev, int qidx,
+                                    VringDesc *desc, VringAvail *avail,
+                                    VringUsed *used) {
+    auto &vq = dev->vqs[qidx];
+    auto &ring = dev->rings[qidx];
+    Qcow2Image *img = dev->qcow2.get();
+    uint32_t qnum = vq.num;
+
+    constexpr size_t   MAX_BLK_REQ_BYTES = 8ULL * 1024 * 1024;
+    constexpr uint32_t MAX_SUBOPS        = 1024;
+    constexpr uint64_t TAG_KICK          = 0xFFFFFFFF00000001ULL;
+    constexpr uint64_t TAG_STOP          = 0xFFFFFFFF00000002ULL;
+
+    uint16_t last_avail = used->idx;
+    std::vector<QcowReqSlot> slots(qnum);
+    std::vector<QcowSubOp>   subops(MAX_SUBOPS);
+    std::vector<uint32_t>    free_ops;
+    free_ops.reserve(MAX_SUBOPS);
+    for (uint32_t i = MAX_SUBOPS; i > 0; i--) free_ops.push_back(i - 1);
+
+    std::vector<Qcow2Extent> exts;
+    exts.reserve(32);
+
+    uint32_t in_flight    = 0; // total in-flight QcowSubOp SQEs
+    uint32_t pending_sqes = 0;
+    bool kick_armed = false;
+    bool stop_armed = false;
+    bool stopping   = false;
+
+    void *bounce = nullptr;
+    size_t bounce_cap = 0;
+    auto ensure_bounce = [&](size_t need) -> uint8_t * {
+        if (need == 0 || need > MAX_BLK_REQ_BYTES + 8192ULL) return nullptr;
+        if (need <= bounce_cap && bounce) return (uint8_t *)bounce;
+        size_t alloc_sz = (need + 4095ULL) & ~4095ULL;
+        void *nb = nullptr;
+        if (posix_memalign(&nb, 4096, alloc_sz) != 0) return nullptr;
+        free(bounce);
+        bounce = nb;
+        bounce_cap = alloc_sz;
+        return (uint8_t *)bounce;
+    };
+
+    auto complete_used = [&](uint16_t head, uint8_t *status_ptr,
+                             uint8_t status, uint32_t used_len) {
+        if (status_ptr) *status_ptr = status;
+        auto *ue = &used->ring[used->idx % qnum];
+        ue->id = head;
+        ue->len = used_len;
+        std::atomic_thread_fence(std::memory_order_release);
+        used->idx++;
+    };
+
+    auto submit_subop_sqe = [&](uint32_t op_id) -> bool {
+        auto &op = subops[op_id];
+        struct io_uring_sqe *sqe = ring.get_sqe();
+        if (!sqe) return false;
+        sqe->fd = op.fd;
+        sqe->user_data = (uint64_t)op_id;
+        if (op.niov == 1) {
+            sqe->opcode = (op.req_type == VIRTIO_BLK_T_IN) ? IORING_OP_READ : IORING_OP_WRITE;
+            sqe->addr   = (uint64_t)op.iovs[0].iov_base;
+            sqe->len    = (uint32_t)op.iovs[0].iov_len;
+            sqe->off    = op.host_off + op.done;
+        } else {
+            sqe->opcode = (op.req_type == VIRTIO_BLK_T_IN) ? IORING_OP_READV : IORING_OP_WRITEV;
+            sqe->addr   = (uint64_t)op.iovs;
+            sqe->len    = (uint32_t)op.niov;
+            sqe->off    = op.host_off + op.done;
+        }
+        pending_sqes++;
+        return true;
+    };
+
+    auto arm_poll = [&](int fd, uint64_t tag) -> bool {
+        struct io_uring_sqe *sqe = ring.get_sqe();
+        if (!sqe) return false;
+        sqe->opcode = IORING_OP_POLL_ADD;
+        sqe->fd = fd;
+        sqe->poll_events = POLLIN;
+        sqe->user_data = tag;
+        pending_sqes++;
+        return true;
+    };
+
+    auto inject_irq = [&]() {
+        std::lock_guard<std::mutex> lk(dev->irq_mtx);
+        dev->irq_status |= 1;
+        vmm->set_irq_line(dev->irq, 0);
+        vmm->set_irq_line(dev->irq, 1);
+    };
+
+    while (true) {
+        if (!stopping && dev->stop.load(std::memory_order_acquire)) {
+            stopping = true;
+            if (kick_armed) {
+                uint64_t one = 1;
+                ssize_t nw = ::write(vq.kick_fd, &one, sizeof(one));
+                (void)nw;
+            }
+            if (stop_armed) {
+                uint64_t one = 1;
+                ssize_t nw = ::write(dev->stop_fd, &one, sizeof(one));
+                (void)nw;
+            }
+        }
+
+        if (!stopping && !stop_armed && ring.sq_space() >= 2) {
+            if (arm_poll(dev->stop_fd, TAG_STOP)) stop_armed = true;
+        }
+
+        bool completed_any = false;
+        bool flush_barrier_wait = false;
+
+        // Batch-harvest available virtqueue descriptors into async io_uring sub-ops
+        if (!stopping) {
+            std::atomic_thread_fence(std::memory_order_acquire);
+            uint32_t budget = qnum;
+            while (budget-- > 0 && last_avail != avail->idx &&
+                   free_ops.size() >= 16 && ring.sq_space() > 16) {
+                uint16_t head = avail->ring[last_avail % qnum];
+                last_avail++;
+
+                struct iovec data_iovs[128];
+                int niov = 0;
+                size_t data_len = 0;
+                bool all_data_writable = true;
+                bool any_data_writable = false;
+
+                VirtioBlkReqHdr hdr_copy = {};
+                bool have_hdr = false;
+                uint8_t *status_ptr = nullptr;
+                bool chain_ok = (head < qnum && !slots[head].in_use);
+
+                uint16_t cur = head;
+                for (int step = 0; chain_ok && step < 256; step++) {
+                    if (cur >= qnum) { chain_ok = false; break; }
+                    VringDesc d = desc[cur];
+                    bool has_next = (d.flags & VRING_DESC_F_NEXT) != 0;
+                    bool is_write = (d.flags & VRING_DESC_F_WRITE) != 0;
+
+                    if (step == 0) {
+                        if (is_write || d.len < sizeof(VirtioBlkReqHdr)) {
+                            chain_ok = false; break;
+                        }
+                        const void *hdr_ptr = vmm->gpa_to_hva(d.addr, sizeof(VirtioBlkReqHdr));
+                        if (!hdr_ptr) { chain_ok = false; break; }
+                        memcpy(&hdr_copy, hdr_ptr, sizeof(hdr_copy));
+                        have_hdr = true;
+                    } else if (!has_next) {
+                        if (!is_write || d.len < 1) {
+                            chain_ok = false; break;
+                        }
+                        status_ptr = vmm->gpa_to_hva(d.addr, 1);
+                        if (!status_ptr) { chain_ok = false; break; }
+                    } else {
+                        if (niov >= 128 || d.len == 0 ||
+                            d.len > MAX_BLK_REQ_BYTES - data_len) {
+                            chain_ok = false; break;
+                        }
+                        uint8_t *buf = vmm->gpa_to_hva(d.addr, d.len);
+                        if (!buf) { chain_ok = false; break; }
+                        data_iovs[niov].iov_base = buf;
+                        data_iovs[niov].iov_len  = d.len;
+                        niov++;
+                        data_len += d.len;
+                        if (is_write) any_data_writable = true;
+                        else all_data_writable = false;
+                    }
+                    if (!has_next) break;
+                    cur = d.next;
+                }
+
+                if (!chain_ok || !have_hdr || !status_ptr) {
+                    complete_used(head, status_ptr, VIRTIO_BLK_S_IOERR, status_ptr ? 1 : 0);
+                    completed_any = true;
+                    continue;
+                }
+
+                uint32_t req_type = hdr_copy.type;
+                bool sector_ok = (hdr_copy.sector <= dev->size_bytes / 512ULL);
+                uint64_t offset = sector_ok ? (hdr_copy.sector * 512ULL) : dev->size_bytes;
+
+                if (req_type == VIRTIO_BLK_T_IN || req_type == VIRTIO_BLK_T_OUT) {
+                    bool perms_ok = (req_type == VIRTIO_BLK_T_IN)
+                                        ? all_data_writable
+                                        : (!dev->readonly && !any_data_writable);
+                    if (!sector_ok || !perms_ok || offset > dev->size_bytes ||
+                        data_len > dev->size_bytes - offset || niov == 0) {
+                        complete_used(head, status_ptr, VIRTIO_BLK_S_IOERR, 1);
+                        completed_any = true;
+                        continue;
+                    }
+
+                    bool mapped = (req_type == VIRTIO_BLK_T_IN)
+                                      ? img->map_read(offset, data_len, exts)
+                                      : img->map_write(offset, data_len, exts);
+                    if (!mapped) {
+                        complete_used(head, status_ptr, VIRTIO_BLK_S_IOERR, 1);
+                        completed_any = true;
+                        continue;
+                    }
+
+                    // Ensure we have enough sub-op slots + SQ space for multi-extent request
+                    size_t data_exts = 0;
+                    for (const auto &e : exts)
+                        if (e.kind == Qcow2ExtentKind::DATA) data_exts++;
+                    if (data_exts > free_ops.size() || data_exts + 4 > ring.sq_space()) {
+                        if (in_flight > 0) {
+                            // Drain current batch first, then re-process this request
+                            last_avail--;
+                            break;
+                        }
+                    }
+
+                    auto &slot = slots[head];
+                    slot.in_use        = true;
+                    slot.head          = head;
+                    slot.status_ptr    = status_ptr;
+                    slot.used_len      = (req_type == VIRTIO_BLK_T_IN)
+                                             ? (uint32_t)(data_len + 1) : 1U;
+                    slot.remaining_ops = 0;
+                    slot.any_error     = false;
+
+                    for (const auto &e : exts) {
+                        if (e.kind == Qcow2ExtentKind::ZERO) {
+                            if (req_type == VIRTIO_BLK_T_IN) {
+                                zero_iov_slice(data_iovs, niov, (size_t)e.guest_off, (size_t)e.length);
+                            }
+                            continue;
+                        }
+
+                        struct iovec slice_iov[128];
+                        int sniov = slice_iovecs(data_iovs, niov, (size_t)e.guest_off,
+                                                 (size_t)e.length, slice_iov, 128);
+                        if (sniov <= 0) {
+                            slot.any_error = true;
+                            continue;
+                        }
+
+                        bool aligned = true;
+                        uint32_t align = dev->logical_bs;
+                        if (dev->direct_io) {
+                            if ((e.host_offset & (align - 1)) != 0) aligned = false;
+                            for (int i = 0; i < sniov && aligned; i++) {
+                                if ((((uintptr_t)slice_iov[i].iov_base) & (align - 1)) != 0 ||
+                                    (slice_iov[i].iov_len & (align - 1)) != 0) {
+                                    aligned = false;
+                                }
+                            }
+                        }
+
+                        if (aligned && !free_ops.empty() && ring.sq_space() > 4) {
+                            uint32_t op_id = free_ops.back();
+                            free_ops.pop_back();
+                            auto &op = subops[op_id];
+                            op.in_use   = true;
+                            op.req_head = head;
+                            op.fd       = e.fd;
+                            op.host_off = e.host_offset;
+                            op.req_type = req_type;
+                            op.len      = (size_t)e.length;
+                            op.done     = 0;
+                            op.niov     = sniov;
+                            memcpy(op.iovs, slice_iov, sizeof(struct iovec) * (size_t)sniov);
+                            if (submit_subop_sqe(op_id)) {
+                                slot.remaining_ops++;
+                                in_flight++;
+                            } else {
+                                op.in_use = false;
+                                free_ops.push_back(op_id);
+                                slot.any_error = true;
+                            }
+                        } else if (aligned) {
+                            // Overflow sync fallback if single request spans >MAX_SUBOPS
+                            bool ok = (req_type == VIRTIO_BLK_T_IN)
+                                          ? blk_preadv_full(e.fd, slice_iov, sniov, e.host_offset, (size_t)e.length)
+                                          : blk_pwritev_full(e.fd, slice_iov, sniov, e.host_offset, (size_t)e.length);
+                            if (!ok) slot.any_error = true;
+                        } else {
+                            // Unaligned O_DIRECT sync bounce
+                            uint64_t a_off = e.host_offset & ~((uint64_t)align - 1);
+                            size_t pad_head = (size_t)(e.host_offset - a_off);
+                            size_t a_len = (pad_head + (size_t)e.length + align - 1) & ~((size_t)align - 1);
+                            uint8_t *bb = ensure_bounce(a_len);
+                            bool ok = false;
+                            if (bb) {
+                                if (req_type == VIRTIO_BLK_T_IN) {
+                                    if (blk_pread_full(e.fd, bb, a_len, a_off)) {
+                                        size_t pos = pad_head;
+                                        for (int i = 0; i < sniov; i++) {
+                                            memcpy(slice_iov[i].iov_base, bb + pos, slice_iov[i].iov_len);
+                                            pos += slice_iov[i].iov_len;
+                                        }
+                                        ok = true;
+                                    }
+                                } else {
+                                    bool pre_ok = true;
+                                    if (pad_head != 0 || pad_head + (size_t)e.length != a_len)
+                                        pre_ok = blk_pread_full(e.fd, bb, a_len, a_off);
+                                    if (pre_ok) {
+                                        size_t pos = pad_head;
+                                        for (int i = 0; i < sniov; i++) {
+                                            memcpy(bb + pos, slice_iov[i].iov_base, slice_iov[i].iov_len);
+                                            pos += slice_iov[i].iov_len;
+                                        }
+                                        ok = blk_pwrite_full(e.fd, bb, a_len, a_off);
+                                    }
+                                }
+                            }
+                            if (!ok) slot.any_error = true;
+                        }
+                    }
+
+                    if (slot.remaining_ops == 0) {
+                        uint8_t st = slot.any_error ? VIRTIO_BLK_S_IOERR : VIRTIO_BLK_S_OK;
+                        uint32_t ul = slot.any_error ? 1U : slot.used_len;
+                        slot.in_use = false;
+                        complete_used(head, status_ptr, st, ul);
+                        completed_any = true;
+                    }
+                } else if (req_type == VIRTIO_BLK_T_FLUSH) {
+                    if (in_flight > 0) {
+                        // Strict barrier: wait for all prior async io_uring writes to finish first
+                        last_avail--;
+                        flush_barrier_wait = true;
+                        break;
+                    }
+                    uint8_t st = (dev->readonly || img->flush())
+                                     ? VIRTIO_BLK_S_OK : VIRTIO_BLK_S_IOERR;
+                    complete_used(head, status_ptr, st, 1);
+                    completed_any = true;
+                } else if (req_type == VIRTIO_BLK_T_GET_ID) {
+                    if (all_data_writable && niov > 0) {
+                        size_t id_len = strlen(dev->disk_id);
+                        size_t rem = id_len, pos = 0;
+                        for (int i = 0; i < niov && rem > 0; i++) {
+                            size_t n = std::min(rem, data_iovs[i].iov_len);
+                            memcpy(data_iovs[i].iov_base, dev->disk_id + pos, n);
+                            pos += n;
+                            rem -= n;
+                        }
+                        complete_used(head, status_ptr, VIRTIO_BLK_S_OK, (uint32_t)(pos + 1));
+                    } else {
+                        complete_used(head, status_ptr, VIRTIO_BLK_S_IOERR, 1);
+                    }
+                    completed_any = true;
+                } else {
+                    complete_used(head, status_ptr, VIRTIO_BLK_S_UNSUPP, 1);
+                    completed_any = true;
+                }
+            }
+        }
+
+        if (completed_any) {
+            inject_irq();
+            completed_any = false;
+        }
+
+        if (!stopping && !kick_armed && !flush_barrier_wait && ring.sq_space() >= 1) {
+            if (arm_poll(vq.kick_fd, TAG_KICK)) kick_armed = true;
+        }
+
+        if (stopping && in_flight == 0 && !kick_armed && !stop_armed && pending_sqes == 0) {
+            break;
+        }
+
+        bool more_avail = false;
+        if (!stopping && !flush_barrier_wait && free_ops.size() >= 16 && ring.sq_space() > 16) {
+            std::atomic_thread_fence(std::memory_order_acquire);
+            more_avail = (last_avail != avail->idx);
+        }
+
+        uint32_t min_complete = (more_avail || ring.cq_ready() > 0) ? 0U : 1U;
+        if (pending_sqes > 0 || min_complete > 0) {
+            int sr = ring.submit_and_wait(pending_sqes, min_complete);
+            pending_sqes = 0;
+            if (sr < 0 && sr != -EAGAIN && sr != -EBUSY) {
+                fprintf(stderr, "[VMM] virtio-blk[%d] q%d (qcow2): io_uring_enter error %d\n",
+                        dev->index, qidx, sr);
+                break;
+            }
+        }
+
+        // Drain all ready CQEs in one pass
+        while (struct io_uring_cqe *cqe = ring.peek_cqe()) {
+            uint64_t ud = cqe->user_data;
+            int32_t res = cqe->res;
+            ring.cqe_seen();
+
+            if (ud == TAG_STOP) {
+                stop_armed = false;
+                stopping = true;
+                if (kick_armed) {
+                    uint64_t one = 1;
+                    ssize_t nw = ::write(vq.kick_fd, &one, sizeof(one));
+                    (void)nw;
+                }
+                continue;
+            }
+            if (ud == TAG_KICK) {
+                kick_armed = false;
+                uint64_t v;
+                ssize_t nr = ::read(vq.kick_fd, &v, sizeof(v));
+                (void)nr;
+                continue;
+            }
+
+            if (ud >= MAX_SUBOPS) continue;
+            uint32_t op_id = (uint32_t)ud;
+            auto &op = subops[op_id];
+            if (!op.in_use) continue;
+
+            size_t want = op.len - op.done;
+            bool op_finished = false;
+            bool op_err = false;
+
+            if (res == (int32_t)want) {
+                op_finished = true;
+            } else if (res == 0 && op.req_type == VIRTIO_BLK_T_IN) {
+                // Short read past EOF on sparse file -> zero-fill remaining guest buffer
+                zero_iov_slice(op.iovs, op.niov, 0, want);
+                op_finished = true;
+            } else if (res > 0 && (size_t)res < want) {
+                size_t adv = (size_t)res;
+                op.done += adv;
+                int idx = 0;
+                while (idx < op.niov && adv > 0) {
+                    if (adv >= op.iovs[idx].iov_len) {
+                        adv -= op.iovs[idx].iov_len;
+                        idx++;
+                    } else {
+                        op.iovs[idx].iov_base = (uint8_t *)op.iovs[idx].iov_base + adv;
+                        op.iovs[idx].iov_len  -= adv;
+                        adv = 0;
+                    }
+                }
+                if (idx > 0 && idx < op.niov) {
+                    memmove(&op.iovs[0], &op.iovs[idx],
+                            sizeof(struct iovec) * (size_t)(op.niov - idx));
+                }
+                op.niov -= idx;
+                if (op.niov <= 0 || !submit_subop_sqe(op_id)) {
+                    op_finished = true;
+                    op_err = true;
+                }
+            } else if (res == -EAGAIN || res == -EINTR) {
+                if (!submit_subop_sqe(op_id)) {
+                    op_finished = true;
+                    op_err = true;
+                }
+            } else {
+                op_finished = true;
+                op_err = true;
+            }
+
+            if (op_finished) {
+                uint16_t rhead = op.req_head;
+                op.in_use = false;
+                free_ops.push_back(op_id);
+                in_flight--;
+
+                auto &slot = slots[rhead];
+                if (op_err) slot.any_error = true;
+                if (slot.remaining_ops > 0) slot.remaining_ops--;
+                if (slot.in_use && slot.remaining_ops == 0) {
+                    uint8_t st = slot.any_error ? VIRTIO_BLK_S_IOERR : VIRTIO_BLK_S_OK;
+                    uint32_t ul = slot.any_error ? 1U : slot.used_len;
+                    slot.in_use = false;
+                    complete_used(slot.head, slot.status_ptr, st, ul);
+                    completed_any = true;
+                }
+            }
+        }
+
+        if (completed_any) {
+            inject_irq();
+        }
+    }
+
+    free(bounce);
+}
+
+void Vmm::blk_worker_qcow2_sync(Vmm *vmm, VirtioBlkDev *dev, int qidx,
+                                VringDesc *desc, VringAvail *avail,
+                                VringUsed *used) {
+    auto &vq = dev->vqs[qidx];
+    Qcow2Image *img = dev->qcow2.get();
+    uint32_t qnum = vq.num;
+    constexpr size_t MAX_BLK_REQ_BYTES = 8ULL * 1024 * 1024;
+    uint16_t last_avail = used->idx;
+    std::vector<Qcow2Extent> exts;
+    exts.reserve(32);
+
+    struct pollfd pfds[2];
+    pfds[0].fd = vq.kick_fd; pfds[0].events = POLLIN;
+    pfds[1].fd = dev->stop_fd; pfds[1].events = POLLIN;
+
+    while (!dev->stop.load(std::memory_order_acquire)) {
+        bool did_work = false;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        uint32_t budget = qnum;
+        while (budget-- > 0 && last_avail != avail->idx) {
+            uint16_t head = avail->ring[last_avail % qnum];
+            last_avail++;
+
+            struct iovec data_iovs[128];
+            int niov = 0;
+            size_t data_len = 0;
+            bool all_data_writable = true, any_data_writable = false;
+            VirtioBlkReqHdr hdr_copy = {};
+            bool have_hdr = false;
+            uint8_t *status_ptr = nullptr;
+            bool chain_ok = true;
+
+            uint16_t cur = head;
+            for (int step = 0; step < 256; step++) {
+                if (cur >= qnum) { chain_ok = false; break; }
+                VringDesc d = desc[cur];
+                bool has_next = (d.flags & VRING_DESC_F_NEXT) != 0;
+                bool is_write = (d.flags & VRING_DESC_F_WRITE) != 0;
+                if (step == 0) {
+                    if (is_write || d.len < sizeof(VirtioBlkReqHdr)) { chain_ok = false; break; }
+                    const void *hp = vmm->gpa_to_hva(d.addr, sizeof(VirtioBlkReqHdr));
+                    if (!hp) { chain_ok = false; break; }
+                    memcpy(&hdr_copy, hp, sizeof(hdr_copy));
+                    have_hdr = true;
+                } else if (!has_next) {
+                    if (!is_write || d.len < 1) { chain_ok = false; break; }
+                    status_ptr = vmm->gpa_to_hva(d.addr, 1);
+                    if (!status_ptr) { chain_ok = false; break; }
+                } else {
+                    if (niov >= 128 || d.len == 0 || d.len > MAX_BLK_REQ_BYTES - data_len) {
+                        chain_ok = false; break;
+                    }
+                    uint8_t *buf = vmm->gpa_to_hva(d.addr, d.len);
+                    if (!buf) { chain_ok = false; break; }
+                    data_iovs[niov].iov_base = buf;
+                    data_iovs[niov].iov_len  = d.len;
+                    niov++;
+                    data_len += d.len;
+                    if (is_write) any_data_writable = true; else all_data_writable = false;
+                }
+                if (!has_next) break;
+                cur = d.next;
+            }
+
+            uint8_t status = VIRTIO_BLK_S_IOERR;
+            uint32_t used_len = 0;
+            if (chain_ok && have_hdr && status_ptr) {
+                uint32_t rt = hdr_copy.type;
+                bool sector_ok = (hdr_copy.sector <= dev->size_bytes / 512ULL);
+                uint64_t offset = sector_ok ? (hdr_copy.sector * 512ULL) : dev->size_bytes;
+                used_len = 1;
+                if (rt == VIRTIO_BLK_T_IN && sector_ok && all_data_writable &&
+                    offset <= dev->size_bytes && data_len <= dev->size_bytes - offset) {
+                    if (img->map_read(offset, data_len, exts)) {
+                        bool ok = true;
+                        for (const auto &e : exts) {
+                            if (e.kind == Qcow2ExtentKind::ZERO) {
+                                zero_iov_slice(data_iovs, niov, (size_t)e.guest_off, (size_t)e.length);
+                            } else {
+                                struct iovec si[128];
+                                int sn = slice_iovecs(data_iovs, niov, (size_t)e.guest_off, (size_t)e.length, si, 128);
+                                if (sn <= 0 || !blk_preadv_full(e.fd, si, sn, e.host_offset, (size_t)e.length)) {
+                                    ok = false; break;
+                                }
+                            }
+                        }
+                        if (ok) { status = VIRTIO_BLK_S_OK; used_len = (uint32_t)(data_len + 1); }
+                    }
+                } else if (rt == VIRTIO_BLK_T_OUT && sector_ok && !dev->readonly && !any_data_writable &&
+                           offset <= dev->size_bytes && data_len <= dev->size_bytes - offset) {
+                    if (img->map_write(offset, data_len, exts)) {
+                        bool ok = true;
+                        for (const auto &e : exts) {
+                            struct iovec si[128];
+                            int sn = slice_iovecs(data_iovs, niov, (size_t)e.guest_off, (size_t)e.length, si, 128);
+                            if (sn <= 0 || !blk_pwritev_full(e.fd, si, sn, e.host_offset, (size_t)e.length)) {
+                                ok = false; break;
+                            }
+                        }
+                        if (ok) status = VIRTIO_BLK_S_OK;
+                    }
+                } else if (rt == VIRTIO_BLK_T_FLUSH) {
+                    if (dev->readonly || img->flush()) status = VIRTIO_BLK_S_OK;
+                } else if (rt == VIRTIO_BLK_T_GET_ID && all_data_writable && niov > 0) {
+                    size_t id_len = strlen(dev->disk_id), rem = id_len, pos = 0;
+                    for (int i = 0; i < niov && rem > 0; i++) {
+                        size_t n = std::min(rem, data_iovs[i].iov_len);
+                        memcpy(data_iovs[i].iov_base, dev->disk_id + pos, n);
+                        pos += n; rem -= n;
+                    }
+                    status = VIRTIO_BLK_S_OK;
+                    used_len = (uint32_t)(pos + 1);
+                } else if (rt != VIRTIO_BLK_T_IN && rt != VIRTIO_BLK_T_OUT) {
+                    status = VIRTIO_BLK_S_UNSUPP;
+                }
+                *status_ptr = status;
+            }
+            auto *ue = &used->ring[used->idx % qnum];
+            ue->id = head; ue->len = used_len;
+            std::atomic_thread_fence(std::memory_order_release);
+            used->idx++;
+            did_work = true;
+        }
+        if (did_work) {
+            std::lock_guard<std::mutex> lk(dev->irq_mtx);
+            dev->irq_status |= 1;
+            vmm->set_irq_line(dev->irq, 0);
+            vmm->set_irq_line(dev->irq, 1);
+            continue;
+        }
+        int pr = poll(pfds, 2, -1);
+        if (pr < 0) { if (errno == EINTR) continue; break; }
+        if (pfds[1].revents & POLLIN) break;
+        if (pfds[0].revents & POLLIN) { uint64_t v; ssize_t nr = ::read(vq.kick_fd, &v, sizeof(v)); (void)nr; }
+    }
+}
+
 void *blk_worker_func(void *arg) {
     auto *a = (BlkWorkerArg *)arg;
     Vmm *vmm = a->vmm;
@@ -2048,6 +2768,15 @@ void *blk_worker_func(void *arg) {
     auto *used  = (VringUsed *)vmm->gpa_to_hva(vq.device, sizeof(VringUsed) + sizeof(VringUsedElem) * qnum);
     if (!desc || !avail || !used) {
         fprintf(stderr, "[VMM] virtio-blk[%d] q%d: invalid ring GPAs\n", dev->index, qidx);
+        return nullptr;
+    }
+
+    if (dev->qcow2) {
+        if (dev->use_io_uring && dev->rings[qidx].active()) {
+            Vmm::blk_worker_qcow2_io_uring(vmm, dev, qidx, desc, avail, used);
+        } else {
+            Vmm::blk_worker_qcow2_sync(vmm, dev, qidx, desc, avail, used);
+        }
         return nullptr;
     }
 

@@ -58,6 +58,7 @@ extern "C" {
 #endif
 
 #include "virtio.hpp"
+#include "qcow2.hpp"
 
 // ---------------------------------------------------------------------------
 // Debug logging (enabled with --debug flag)
@@ -262,9 +263,16 @@ struct IoUringQueue {
     void cqe_seen();
 };
 
+enum class DiskFormat : uint8_t {
+    AUTO  = 0,
+    RAW   = 1,
+    QCOW2 = 2,
+};
+
 struct VirtioBlkDev {
     int index = 0;
     int fd = -1;
+    std::unique_ptr<Qcow2Image> qcow2;
     bool readonly = false;
     bool direct_io = false;
     bool use_io_uring = false;
@@ -331,10 +339,11 @@ public:
     bool setup_virtio_net(const uint8_t mac[6], bool add_cmdline = true);
     bool connect_tap(const char *tap_name);
 
-    // Virtio-blk (raw image, /dev/loop*, /dev/mapper/*)
+    // Virtio-blk (raw image, qcow2 w/ backing chain, /dev/loop*, /dev/mapper/*)
     bool add_virtio_blk(const char *path, bool readonly = false,
                         bool direct_io = false, int num_queues = 1,
-                        uint32_t queue_size = 256, bool add_cmdline = true);
+                        uint32_t queue_size = 256, bool add_cmdline = true,
+                        DiskFormat format = DiskFormat::AUTO);
 
     // Run
     int run();  // 0 = halt, 1 = snapshot signal, -1 = error
@@ -438,6 +447,12 @@ private:
     static void blk_worker_io_uring(Vmm *vmm, VirtioBlkDev *dev, int qidx,
                                     VringDesc *desc, VringAvail *avail,
                                     VringUsed *used);
+    static void blk_worker_qcow2_io_uring(Vmm *vmm, VirtioBlkDev *dev, int qidx,
+                                          VringDesc *desc, VringAvail *avail,
+                                          VringUsed *used);
+    static void blk_worker_qcow2_sync(Vmm *vmm, VirtioBlkDev *dev, int qidx,
+                                      VringDesc *desc, VringAvail *avail,
+                                      VringUsed *used);
 
     // Vhost-user
     bool vu_connect(const char *sock_path);

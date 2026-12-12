@@ -7,7 +7,7 @@
 #
 # Usage:
 #   sudo VCPUS=4 MEM_MB=4096 ROOTFS=/path/to/rootfs.ext4 [DATA_IMG=/path/to/data.ext4] \
-#        [DISK_MODE=loop|snapshot|raw|reflink] [LOOP_DIRECT=on|off] [DISK_DIRECT=on|off] \
+#        [DISK_MODE=loop|snapshot|raw|reflink|qcow2|qcow2-cow] [LOOP_DIRECT=on|off] [DISK_DIRECT=on|off] \
 #        [DISK_QUEUES=4] [DISK_QUEUE_SIZE=256] [TAP=tap0] [MAC=52:54:00:12:34:56] \
 #        [KERNEL=/path/to/bzImage_or_vmlinux] [EXTRA_CMDLINE="..."] \
 #        ./scripts/launch_loop_vm.sh
@@ -24,7 +24,7 @@ VCPUS="${VCPUS:-4}"
 MEM_MB="${MEM_MB:-4096}"
 ROOTFS="${ROOTFS:-}"
 DATA_IMG="${DATA_IMG:-}"
-DISK_MODE="${DISK_MODE:-loop}"          # loop | snapshot | raw | reflink
+DISK_MODE="${DISK_MODE:-loop}"          # loop | snapshot | raw | reflink | qcow2 | qcow2-cow
 LOOP_DIRECT="${LOOP_DIRECT:-on}"        # on | off (losetup --direct-io)
 LOOP_SECTOR_SIZE="${LOOP_SECTOR_SIZE:-512}"
 DM_CHUNK_SECTORS="${DM_CHUNK_SECTORS:-8}"
@@ -88,8 +88,12 @@ DISK_OPT=""
 
 ROOT_DEV=""
 case "$DISK_MODE" in
-    raw)
+    raw|qcow2)
         ROOT_DEV="$ROOTFS"
+        ;;
+    qcow2-cow)
+        ROOT_DEV="$WORK_DIR/root-ovl.qcow2"
+        qemu-img create -f qcow2 -b "$(realpath "$ROOTFS")" -F qcow2 "$ROOT_DEV" >/dev/null
         ;;
     reflink)
         ROOT_DEV="$WORK_DIR/root-reflink.ext4"
@@ -110,7 +114,7 @@ case "$DISK_MODE" in
         ROOT_DEV="/dev/mapper/$DM_NAME"
         ;;
     *)
-        echo "ERROR: invalid DISK_MODE=$DISK_MODE (expected loop|snapshot|raw|reflink)" >&2
+        echo "ERROR: invalid DISK_MODE=$DISK_MODE (expected loop|snapshot|raw|reflink|qcow2|qcow2-cow)" >&2
         exit 1
         ;;
 esac
@@ -125,8 +129,11 @@ CMD=(
 )
 
 if [[ -n "$DATA_IMG" ]]; then
-    if [[ "$DISK_MODE" == "raw" ]]; then
+    if [[ "$DISK_MODE" == "raw" || "$DISK_MODE" == "qcow2" ]]; then
         DATA_DEV="$DATA_IMG"
+    elif [[ "$DISK_MODE" == "qcow2-cow" ]]; then
+        DATA_DEV="$WORK_DIR/data-ovl.qcow2"
+        qemu-img create -f qcow2 -b "$(realpath "$DATA_IMG")" -F qcow2 "$DATA_DEV" >/dev/null
     elif [[ "$DISK_MODE" == "reflink" ]]; then
         DATA_DEV="$WORK_DIR/data-reflink.ext4"
         cp --reflink=always "$DATA_IMG" "$DATA_DEV"
